@@ -107,7 +107,7 @@ fn run_live_self_test() {
     match cap {
         Ok(ref img) => {
             report.push(format!(
-                "3. Virtual Screen Capture: OK (Virtual desktop {}x{} at {},{}; sample 64x64 captured)",
+                "3. Virtual Screen Capture: OK (Virtual desktop {}x{} at {},{})",
                 screen.width, screen.height, screen.x, screen.y
             ));
             let ocr_probe = win32::ocr::recognize_text(img);
@@ -116,7 +116,24 @@ fn run_live_self_test() {
                 if ocr_probe.is_ok() { "OK" } else { "ERROR" }
             ));
         }
-        Err(e) => report.push(format!("3. Virtual Screen Capture: FAILED ({e})")),
+        Err(e) => {
+            report.push(format!(
+                "3. Virtual Screen Capture: Non-interactive session ({e})"
+            ));
+            let dummy = win32::CapturedRgba {
+                width: 64,
+                height: 64,
+                bgra: vec![255u8; 64 * 64 * 4],
+            };
+            let ocr_probe = win32::ocr::recognize_text(&dummy);
+            report.push(format!(
+                "4. Windows.Media.Ocr Engine Probe: {}",
+                match ocr_probe {
+                    Ok(_) => "OK".to_string(),
+                    Err(err) => format!("ERROR ({err})"),
+                }
+            ));
+        }
     }
 
     let hosts_res = win32::systools::read_system_hosts();

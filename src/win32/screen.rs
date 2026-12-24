@@ -48,13 +48,16 @@ pub fn capture_region(rect: ScreenRect) -> Result<CapturedRgba, String> {
 
     unsafe {
         let hdc_screen = GetDC(None);
-        if hdc_screen.is_invalid() {
+        if hdc_screen.0.is_null() {
             return Err("GetDC(None) failed".into());
         }
+        let release_screen_dc = |dc| {
+            let _ = ReleaseDC(None, dc);
+        };
 
         let hdc_mem = CreateCompatibleDC(hdc_screen);
         if hdc_mem.is_invalid() {
-            let _ = ReleaseDC(None, hdc_screen);
+            release_screen_dc(hdc_screen);
             return Err("CreateCompatibleDC failed".into());
         }
 
@@ -83,13 +86,13 @@ pub fn capture_region(rect: ScreenRect) -> Result<CapturedRgba, String> {
             Ok(b) if !b.is_invalid() && !bits_ptr.is_null() => b,
             _ => {
                 let _ = DeleteDC(hdc_mem);
-                let _ = ReleaseDC(None, hdc_screen);
+                release_screen_dc(hdc_screen);
                 return Err("CreateDIBSection failed".into());
             }
         };
 
         let old_obj = SelectObject(hdc_mem, hbm);
-        let blt_res = BitBlt(
+        let mut blt_res = BitBlt(
             hdc_mem,
             0,
             0,
@@ -100,6 +103,19 @@ pub fn capture_region(rect: ScreenRect) -> Result<CapturedRgba, String> {
             rect.y,
             SRCCOPY | CAPTUREBLT,
         );
+        if blt_res.is_err() {
+            blt_res = BitBlt(
+                hdc_mem,
+                0,
+                0,
+                rect.width,
+                rect.height,
+                hdc_screen,
+                rect.x,
+                rect.y,
+                SRCCOPY,
+            );
+        }
 
         let byte_len = (rect.width as usize) * (rect.height as usize) * 4;
         let mut bgra = vec![0u8; byte_len];
@@ -110,7 +126,7 @@ pub fn capture_region(rect: ScreenRect) -> Result<CapturedRgba, String> {
         let _ = SelectObject(hdc_mem, old_obj);
         let _ = DeleteObject(hbm);
         let _ = DeleteDC(hdc_mem);
-        let _ = ReleaseDC(None, hdc_screen);
+        release_screen_dc(hdc_screen);
 
         blt_res.map_err(|e| format!("Screen BitBlt failed: {e}"))?;
 
