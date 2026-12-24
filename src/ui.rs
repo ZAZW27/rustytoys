@@ -1,33 +1,33 @@
-use crate::color::{ColorFormat, Hsv, Rgb};
-use crate::config::{AppConfig, AwakeMode, ColorActivationAction, FindMouseActivation};
-use crate::power_rename::{
+use rustytoys::color::{ColorFormat, Hsv, Rgb};
+use rustytoys::config::{
+    AppConfig, AwakeMode, ColorActivationAction, FindMouseActivation, HighlighterStyle,
+};
+use rustytoys::power_rename::{
     CaseTransform, PowerRenameOptions, RenameScope, apply_renames, preview_renames, undo_renames,
 };
-use crate::resizer::{ResizePreset, resize_batch};
-use crate::win32::hotkeys::{
-    UiNotification, dispatch_color_picker, dispatch_find_my_mouse, dispatch_screen_ruler,
-    dispatch_shortcut_guide, dispatch_text_extractor, register_egui_context,
-    registered_hotkeys_status, sync_runner_config, unhide_settings_hwnd,
+use rustytoys::resizer::{ResizePreset, resize_batch};
+use rustytoys::win32::hotkeys::{
+    current_cfg, dispatch_color_picker, dispatch_find_my_mouse, dispatch_screen_ruler,
+    dispatch_shortcut_guide, dispatch_text_extractor, ensure_daemon_running, is_daemon_running,
+    stop_running_daemon,
 };
-use crate::win32::locksmith::{LockingProcess, find_locking_processes, kill_process};
-use crate::win32::spotlight::{
-    is_crosshairs_active, is_highlighter_active, toggle_mouse_crosshairs,
-    toggle_mouse_highlighter,
+use rustytoys::win32::integration::{
+    is_context_menu_enabled, is_startup_enabled, set_context_menu_enabled, set_startup_enabled,
+    sibling_exe_paths,
 };
-use crate::win32::systools::{
-    HostEntry, RegKeySection, apply_awake_state, parse_reg_content, read_system_hosts,
-    toggle_windows_light_dark,
-};
+use rustytoys::win32::locksmith::{LockingProcess, find_locking_processes, kill_process};
+use rustytoys::win32::spotlight::{is_highlighter_active, toggle_mouse_highlighter};
+use rustytoys::win32::systools::toggle_windows_light_dark;
 use eframe::egui;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const ACCENT_CYAN: egui::Color32 = egui::Color32::from_rgb(96, 205, 255); // Win11 #60CDFF
-const BG_MICA: egui::Color32 = egui::Color32::from_rgb(32, 32, 32); // #202020
-const CARD_BG: egui::Color32 = egui::Color32::from_rgb(43, 43, 43); // #2B2B2B
-const CARD_BORDER: egui::Color32 = egui::Color32::from_rgb(58, 58, 58); // #3A3A3A
+const ACCENT_CYAN: egui::Color32 = egui::Color32::from_rgb(96, 205, 255);
+const BG_MICA: egui::Color32 = egui::Color32::from_rgb(32, 32, 32);
+const CARD_BG: egui::Color32 = egui::Color32::from_rgb(43, 43, 43);
+const CARD_BORDER: egui::Color32 = egui::Color32::from_rgb(58, 58, 58);
 const MUTED_TEXT: egui::Color32 = egui::Color32::from_rgb(166, 166, 166);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,14 +40,11 @@ pub enum Page {
     ShortcutGuide,
     AlwaysOnTop,
     FindMyMouse,
-    MouseExtras,
+    MouseHighlighter,
     TextExtractor,
     FileLocksmith,
     ImageResizer,
     PowerRename,
-    HostsEditor,
-    EnvVars,
-    RegistryPreview,
 }
 
 enum WorkerMsg {
@@ -58,26 +55,24 @@ enum WorkerMsg {
 pub struct RustyToysApp {
     config: AppConfig,
     page: Page,
-    allow_quit: bool,
-    hotkey_rx: mpsc::Receiver<UiNotification>,
+    compact_popup: bool,
     worker_tx: mpsc::Sender<WorkerMsg>,
     worker_rx: mpsc::Receiver<WorkerMsg>,
 
-    // Color Picker v2.1 state + circular HSV wheel texture
+    // System integration status
+    startup_on: bool,
+    context_menu_on: bool,
+
+    // Color Picker v2.1 state
     active_color: Rgb,
     active_hsv: Hsv,
     hex_input: String,
     show_format_settings: bool,
     wheel_texture: Option<egui::TextureHandle>,
     wheel_cached_v: u8,
-    picker_busy: bool,
 
     // Text Extractor
     last_ocr_text: String,
-    ocr_busy: bool,
-
-    // Screen Ruler
-    last_measurement: String,
 
     // File Locksmith
     locksmith_target: Option<PathBuf>,
@@ -98,31 +93,19 @@ pub struct RustyToysApp {
     rename_opts: PowerRenameOptions,
     rename_last_undo: Vec<(PathBuf, PathBuf)>,
 
-    // Hosts / Env / Registry Preview
-    hosts_entries: Vec<HostEntry>,
-    hosts_filter: String,
-    env_filter: String,
-    reg_path: Option<PathBuf>,
-    reg_raw: String,
-    reg_sections: Vec<RegKeySection>,
-
     toast: Option<(String, Instant)>,
 }
 
 impl RustyToysApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
-        config: AppConfig,
-        hotkey_rx: mpsc::Receiver<UiNotification>,
         initial_page: Page,
+        compact_popup: bool,
         initial_locksmith: Option<PathBuf>,
         initial_resize: Vec<PathBuf>,
     ) -> Self {
         apply_winui3_dark_theme(&cc.egui_ctx);
-        register_egui_context(cc.egui_ctx.clone());
-        sync_runner_config(&config);
-        apply_awake_state(config.awake_mode, config.awake_keep_display_on);
-
+        let config = AppConfig::load();
         let initial_color = config
             .color_history
             .first()
@@ -130,27 +113,23 @@ impl RustyToysApp {
             .map(Rgb::from_array)
             .unwrap_or(Rgb::new(41, 158, 222));
         let active_hsv = initial_color.to_hsv();
-
         let (worker_tx, worker_rx) = mpsc::channel();
-        let hosts_entries = read_system_hosts().unwrap_or_default();
 
         let mut app = Self {
             config,
             page: initial_page,
-            allow_quit: false,
-            hotkey_rx,
+            compact_popup,
             worker_tx,
             worker_rx,
+            startup_on: is_startup_enabled(),
+            context_menu_on: is_context_menu_enabled(),
             active_color: initial_color,
             active_hsv,
             hex_input: initial_color.to_hex(),
             show_format_settings: false,
             wheel_texture: None,
             wheel_cached_v: 255,
-            picker_busy: false,
             last_ocr_text: String::new(),
-            ocr_busy: false,
-            last_measurement: String::new(),
             locksmith_target: None,
             locksmith_results: Vec::new(),
             locksmith_busy: false,
@@ -164,12 +143,6 @@ impl RustyToysApp {
             rename_files: Vec::new(),
             rename_opts: PowerRenameOptions::default(),
             rename_last_undo: Vec::new(),
-            hosts_entries,
-            hosts_filter: String::new(),
-            env_filter: String::new(),
-            reg_path: None,
-            reg_raw: String::new(),
-            reg_sections: Vec::new(),
             toast: None,
         };
 
@@ -191,38 +164,15 @@ impl RustyToysApp {
     }
 
     fn save_config(&mut self) {
-        sync_runner_config(&self.config);
-        apply_awake_state(self.config.awake_mode, self.config.awake_keep_display_on);
-        let _ = self.config.save();
+        if let Err(e) = self.config.save() {
+            self.show_toast(format!("Save error: {e}"));
+        }
     }
 
     fn set_active_color(&mut self, rgb: Rgb) {
         self.active_color = rgb;
         self.active_hsv = rgb.to_hsv();
         self.hex_input = rgb.to_hex();
-    }
-
-    fn bring_window_to_front(&self, ctx: &egui::Context) {
-        unhide_settings_hwnd();
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-    }
-
-    fn trigger_color_picker(&mut self, _ctx: &egui::Context) {
-        dispatch_color_picker();
-    }
-
-    fn trigger_text_extractor(&mut self, _ctx: &egui::Context) {
-        dispatch_text_extractor();
-    }
-
-    fn trigger_find_my_mouse(&self) {
-        dispatch_find_my_mouse();
-    }
-
-    fn trigger_screen_ruler(&mut self, _ctx: &egui::Context) {
-        dispatch_screen_ruler();
     }
 
     fn trigger_locksmith_scan(&mut self, path: PathBuf, ctx: &egui::Context) {
@@ -237,47 +187,7 @@ impl RustyToysApp {
         });
     }
 
-    fn poll_events(&mut self, ctx: &egui::Context) {
-        while let Ok(note) = self.hotkey_rx.try_recv() {
-            match note {
-                UiNotification::OpenSettings => self.bring_window_to_front(ctx),
-                UiNotification::ColorPicked {
-                    rgb,
-                    open_editor,
-                    copied,
-                } => {
-                    self.set_active_color(rgb);
-                    self.config = self.config.with_recorded_color(rgb.to_array());
-                    self.save_config();
-                    if !copied.is_empty() {
-                        self.show_toast(format!("Copied: {copied}"));
-                    }
-                    if open_editor {
-                        self.page = Page::ColorPicker;
-                        self.bring_window_to_front(ctx);
-                    }
-                }
-                UiNotification::OcrExtracted(text) => {
-                    self.last_ocr_text = text;
-                    self.show_toast("Copied extracted OCR text to clipboard");
-                }
-                UiNotification::RulerMeasured(dim) => {
-                    self.last_measurement = dim.clone();
-                    self.show_toast(format!("Copied measurement: {dim}"));
-                }
-                UiNotification::Toast(t) => self.show_toast(t),
-                UiNotification::CursorWrapToggled(on) => {
-                    self.config.cursor_wrap_enabled = on;
-                    self.save_config();
-                    self.show_toast(if on { "Cursor Wrap ON" } else { "Cursor Wrap OFF" });
-                }
-                UiNotification::ExitApp => {
-                    self.allow_quit = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            }
-        }
-
+    fn poll_workers(&mut self) {
         while let Ok(msg) = self.worker_rx.try_recv() {
             match msg {
                 WorkerMsg::LocksmithDone(path, res) => {
@@ -286,7 +196,7 @@ impl RustyToysApp {
                     match res {
                         Ok(list) => {
                             if list.is_empty() {
-                                self.show_toast("No locking processes found");
+                                self.show_toast("No locking processes found — file is unlocked!");
                             }
                             self.locksmith_results = list;
                         }
@@ -315,9 +225,6 @@ impl RustyToysApp {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // WinUI 3 Sidebar Navigation
-    // -----------------------------------------------------------------------
     fn render_sidebar(&mut self, ui: &mut egui::Ui) {
         ui.add_space(10.0);
         ui.horizontal(|ui| {
@@ -328,34 +235,30 @@ impl RustyToysApp {
                     .size(18.0)
                     .color(egui::Color32::WHITE),
             );
-            ui.label(egui::RichText::new("v0.2").size(11.0).color(ACCENT_CYAN));
+            ui.label(egui::RichText::new("v0.3").size(11.0).color(ACCENT_CYAN));
         });
-        ui.add_space(2.0);
         ui.horizontal(|ui| {
             ui.add_space(6.0);
-            ui.label(egui::RichText::new("PowerToys in Native Rust").size(11.0).color(MUTED_TEXT));
+            ui.label(egui::RichText::new("On-Demand Architecture").size(11.0).color(MUTED_TEXT));
         });
         ui.add_space(10.0);
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             self.nav_item(ui, Page::Dashboard, "Dashboard");
 
-            nav_category(ui, "System Tools");
+            nav_category(ui, "System & Quick Tools");
             self.nav_item(ui, Page::ColorPicker, "Color Picker");
             self.nav_item(ui, Page::Awake, "Awake");
             self.nav_item(ui, Page::LightSwitch, "Light Switch");
             self.nav_item(ui, Page::ScreenRuler, "Screen Ruler");
             self.nav_item(ui, Page::ShortcutGuide, "Shortcut Guide");
-            self.nav_item(ui, Page::HostsEditor, "Hosts File Editor");
-            self.nav_item(ui, Page::EnvVars, "Environment Variables");
-            self.nav_item(ui, Page::RegistryPreview, "Registry Preview");
 
             nav_category(ui, "Windowing");
             self.nav_item(ui, Page::AlwaysOnTop, "Always On Top");
 
             nav_category(ui, "Mouse Utilities");
             self.nav_item(ui, Page::FindMyMouse, "Find My Mouse");
-            self.nav_item(ui, Page::MouseExtras, "Crosshairs / Highlighter");
+            self.nav_item(ui, Page::MouseHighlighter, "Mouse Highlighter");
 
             nav_category(ui, "Files & Text");
             self.nav_item(ui, Page::TextExtractor, "Text Extractor");
@@ -404,140 +307,142 @@ impl RustyToysApp {
         ui.add_space(2.0);
     }
 
-    // -----------------------------------------------------------------------
-    // Pages
-    // -----------------------------------------------------------------------
-
-    fn render_dashboard(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn render_dashboard(&mut self, ui: &mut egui::Ui) {
         page_header(
             ui,
             "Dashboard",
-            "Active modules, system tray behavior, and live Windows RegisterHotKey status.",
+            "Pure Win32 background listener (rustytoysd.exe) + zero-idle-RAM on-demand UI.",
         );
 
-        // System Tray & Hotkey Registration Health Card
-        let regs = registered_hotkeys_status();
-        let ok_count = regs.iter().filter(|(_, ok)| *ok).count();
-        let total = regs.len();
-
-        let mut changed = false;
+        let daemon_alive = is_daemon_running();
         settings_card(
             ui,
-            "Run in System Tray (Close hides window)",
-            "Keep global shortcuts active in the background at ~15 MB RAM when closing Settings.",
+            "On-Demand Background Listener (rustytoysd.exe)",
+            if daemon_alive {
+                "Running in System Tray (~2-4 MB RAM). Closing this Settings window frees 100% of GUI RAM!"
+            } else {
+                "Stopped. Click Start Listener to activate global shortcuts."
+            },
             |ui| {
-                if fluent_toggle(ui, &mut self.config.minimize_to_tray).changed() {
-                    changed = true;
+                if daemon_alive {
+                    if ui.button("Stop Listener").clicked() {
+                        let _ = stop_running_daemon();
+                    }
+                    ui.colored_label(egui::Color32::from_rgb(80, 220, 125), "ACTIVE");
+                } else if ui.button("Start Listener").clicked() {
+                    if let Err(e) = ensure_daemon_running() {
+                        self.toast = Some((e, Instant::now()));
+                    }
                 }
             },
         );
 
-        egui::Frame::NONE
-            .fill(CARD_BG)
-            .stroke(egui::Stroke::new(1.0_f32, CARD_BORDER))
-            .corner_radius(8.0)
-            .inner_margin(12.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let badge_col = if ok_count == total && total > 0 {
-                        egui::Color32::from_rgb(75, 210, 120)
-                    } else {
-                        egui::Color32::from_rgb(255, 185, 60)
-                    };
-                    ui.colored_label(
-                        badge_col,
-                        format!("System Global Hotkeys Registered: {ok_count}/{total}"),
-                    );
-                    if ok_count < total {
-                        ui.label(
-                            egui::RichText::new("(Exit Microsoft PowerToys if a shortcut conflicts)")
-                                .size(11.5)
-                                .color(MUTED_TEXT),
-                        );
+        // Windows Startup & Explorer Context Menu Toggles
+        let mut startup_toggle = self.startup_on;
+        settings_card(
+            ui,
+            "Run RustyToys Listener at Windows Startup",
+            "Registers rustytoysd.exe in HKCU\\...\\CurrentVersion\\Run (no Admin required).",
+            |ui| {
+                if fluent_toggle(ui, &mut startup_toggle).changed() {
+                    if let Ok((daemon_exe, _)) = sibling_exe_paths() {
+                        match set_startup_enabled(startup_toggle, &daemon_exe) {
+                            Ok(()) => {
+                                self.startup_on = startup_toggle;
+                            }
+                            Err(e) => self.toast = Some((e, Instant::now())),
+                        }
                     }
-                });
-                ui.collapsing("View per-shortcut registration status", |ui| {
-                    for (name, ok) in &regs {
-                        ui.horizontal(|ui| {
-                            ui.colored_label(
-                                if *ok {
-                                    egui::Color32::from_rgb(80, 220, 125)
-                                } else {
-                                    egui::Color32::from_rgb(255, 100, 100)
-                                },
-                                if *ok { "OK" } else { "CONFLICT" },
-                            );
-                            ui.label(name);
-                        });
-                    }
-                });
-            });
-        ui.add_space(10.0);
+                }
+            },
+        );
 
-        // Quick Module Toggle Cards (PowerToys Dashboard layout)
-        ui.strong("Quick Access & Module Toggles");
+        let mut ctx_toggle = self.context_menu_on;
+        settings_card(
+            ui,
+            "Explorer Right-Click Menu (File Locksmith & Image Resizer)",
+            "Right-click any file/folder -> 'Unlock with File Locksmith' or 'Resize with Image Resizer'.",
+            |ui| {
+                if fluent_toggle(ui, &mut ctx_toggle).changed() {
+                    if let Ok((_, gui_exe)) = sibling_exe_paths() {
+                        match set_context_menu_enabled(ctx_toggle, &gui_exe) {
+                            Ok(()) => {
+                                self.context_menu_on = ctx_toggle;
+                            }
+                            Err(e) => self.toast = Some((e, Instant::now())),
+                        }
+                    }
+                }
+            },
+        );
+
+        ui.add_space(8.0);
+        ui.strong("Active Modules");
         ui.add_space(6.0);
 
-        let mut pick_now = false;
-        let mut ocr_now = false;
-        let mut spot_now = false;
-        let mut ruler_now = false;
-
-        settings_card(ui, "Color Picker", "Pick colors from anywhere on screen & open Color Wheel editor.", |ui| {
+        let mut changed = false;
+        settings_card(ui, "Color Picker", "Live pixel-grid loupe + circular HSV Color Wheel.", |ui| {
             keycap_row(ui, &["Win", "Shift", "C"]);
-            if ui.button("Launch").clicked() {
-                pick_now = true;
+            if ui.button("Pick").clicked() {
+                dispatch_color_picker();
             }
             if fluent_toggle(ui, &mut self.config.color_picker_enabled).changed() {
                 changed = true;
             }
         });
 
-        settings_card(ui, "Find My Mouse", "Animated 9x zoom spotlight locating your cursor.", |ui| {
+        settings_card(ui, "Find My Mouse", "144Hz dirty-rect spotlight overlay.", |ui| {
             keycap_row(ui, &["2x Ctrl"]);
             if ui.button("Test").clicked() {
-                spot_now = true;
+                dispatch_find_my_mouse();
             }
             if fluent_toggle(ui, &mut self.config.find_my_mouse_enabled).changed() {
                 changed = true;
             }
         });
 
-        settings_card(ui, "Text Extractor", "Copy text from any image/video via native Windows OCR.", |ui| {
+        settings_card(ui, "Mouse Highlighter", "Customizable 144Hz click highlights.", |ui| {
+            keycap_row(ui, &["Win", "Shift", "H"]);
+            if fluent_toggle(ui, &mut self.config.mouse_highlighter_enabled).changed() {
+                changed = true;
+            }
+        });
+
+        settings_card(ui, "Text Extractor", "Native Windows.Media.Ocr screen-snip.", |ui| {
             keycap_row(ui, &["Win", "Shift", "T"]);
             if ui.button("Snip").clicked() {
-                ocr_now = true;
+                dispatch_text_extractor();
             }
             if fluent_toggle(ui, &mut self.config.text_extractor_enabled).changed() {
                 changed = true;
             }
         });
 
-        settings_card(ui, "Always On Top", "Pin active window above all others with #CC1C4C border.", |ui| {
+        settings_card(ui, "Always On Top", "Pin window + PowerToys sound + custom border thickness.", |ui| {
             keycap_row(ui, &["Win", "~"]);
             if fluent_toggle(ui, &mut self.config.always_on_top_enabled).changed() {
                 changed = true;
             }
         });
 
-        settings_card(ui, "Screen Ruler", "Pixel-tolerance edge-detect & box measurement tool.", |ui| {
+        settings_card(ui, "Screen Ruler", "Pixel-tolerance edge-detect & box ruler.", |ui| {
             keycap_row(ui, &["Win", "Ctrl", "Shift", "M"]);
             if ui.button("Measure").clicked() {
-                ruler_now = true;
+                dispatch_screen_ruler();
             }
             if fluent_toggle(ui, &mut self.config.screen_ruler_enabled).changed() {
                 changed = true;
             }
         });
 
-        settings_card(ui, "Light Switch", "Flip Windows 11 System & Apps between Dark and Light mode.", |ui| {
+        settings_card(ui, "Light Switch", "Toggle Windows 11 System & App Dark/Light mode.", |ui| {
             keycap_row(ui, &["Win", "Ctrl", "Shift", "D"]);
             if fluent_toggle(ui, &mut self.config.light_switch_enabled).changed() {
                 changed = true;
             }
         });
 
-        settings_card(ui, "Paste as Plain Text", "Paste clipboard text stripped of rich formatting.", |ui| {
+        settings_card(ui, "Paste as Plain Text", "Strip rich text formatting on paste.", |ui| {
             keycap_row(ui, &["Win", "Ctrl", "Alt", "V"]);
             if fluent_toggle(ui, &mut self.config.paste_plain_enabled).changed() {
                 changed = true;
@@ -547,23 +452,8 @@ impl RustyToysApp {
         if changed {
             self.save_config();
         }
-        if pick_now {
-            self.trigger_color_picker(ctx);
-        }
-        if ocr_now {
-            self.trigger_text_extractor(ctx);
-        }
-        if spot_now {
-            self.trigger_find_my_mouse();
-        }
-        if ruler_now {
-            self.trigger_screen_ruler(ctx);
-        }
     }
 
-    // -----------------------------------------------------------------------
-    // PowerToys ColorPickerUI + Interactive Circular HSV Color Wheel
-    // -----------------------------------------------------------------------
     fn ensure_wheel_texture(&mut self, ctx: &egui::Context, val_pct: f32) -> egui::TextureId {
         let v_byte = (val_pct.clamp(5.0, 100.0) * 2.55).round() as u8;
         if self.wheel_texture.is_none() || (self.wheel_cached_v as i16 - v_byte as i16).abs() >= 2 {
@@ -588,7 +478,6 @@ impl RustyToysApp {
                             s: sat,
                             v: val_pct.clamp(5.0, 100.0),
                         });
-                        // Smooth 1px anti-aliased edge
                         let alpha = ((radius + 1.0 - dist).clamp(0.0, 1.0) * 255.0) as u8;
                         rgba[idx] = c.r;
                         rgba[idx + 1] = c.g;
@@ -609,7 +498,6 @@ impl RustyToysApp {
     }
 
     fn render_color_picker(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        // PowerToys ColorPickerUI Top Bar: Eyedropper + 20-color History Circles + Settings toggle
         ui.horizontal(|ui| {
             let pick_btn = egui::Button::new(
                 egui::RichText::new("Pick a color")
@@ -618,13 +506,17 @@ impl RustyToysApp {
             )
             .fill(ACCENT_CYAN)
             .min_size(egui::vec2(105.0, 32.0));
-            if ui.add_enabled(!self.picker_busy, pick_btn).clicked() {
-                self.trigger_color_picker(ctx);
+            if ui.add(pick_btn).clicked() {
+                dispatch_color_picker();
             }
             ui.add_space(6.0);
             keycap_row(ui, &["Win", "Shift", "C"]);
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.compact_popup && ui.button("All Settings").clicked() {
+                    self.compact_popup = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(880.0, 610.0)));
+                }
                 if ui
                     .selectable_label(self.show_format_settings, "Settings & Formats")
                     .clicked()
@@ -633,10 +525,9 @@ impl RustyToysApp {
                 }
             });
         });
-
         ui.add_space(8.0);
 
-        // History strip (PowerToys circular swatches)
+        // 20-color History strip
         egui::ScrollArea::horizontal().show(ui, |ui| {
             ui.horizontal(|ui| {
                 let hist = self.config.color_history.clone();
@@ -673,10 +564,9 @@ impl RustyToysApp {
                 }
             });
         });
-
         ui.add_space(8.0);
 
-        // PowerToys 6-Shade Tonal Strip (click any shade to select!)
+        // 6-Shade Tonal Bar
         let shades = self.active_color.shades_6();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
@@ -696,32 +586,29 @@ impl RustyToysApp {
                 let btn = egui::Button::new(egui::RichText::new(label).color(fg).size(11.5))
                     .fill(fill)
                     .corner_radius(6.0)
-                    .min_size(egui::vec2(each_w, 42.0));
+                    .min_size(egui::vec2(each_w, 40.0));
                 if ui.add(btn).clicked() {
                     self.set_active_color(*shade);
                 }
             }
         });
-
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
         if self.show_format_settings {
             self.render_color_picker_settings_drawer(ui);
             return;
         }
 
-        // Main Split: Left = Clean Circular Color Wheel + Brightness Slider | Right = PowerToys Format Cards
         ui.columns(2, |cols| {
-            // LEFT: Circular HSV Color Wheel
             egui::Frame::NONE
                 .fill(CARD_BG)
                 .stroke(egui::Stroke::new(1.0_f32, CARD_BORDER))
                 .corner_radius(8.0)
-                .inner_margin(12.0)
+                .inner_margin(10.0)
                 .show(&mut cols[0], |ui| {
                     ui.vertical_centered(|ui| {
                         let tex_id = self.ensure_wheel_texture(ctx, self.active_hsv.v);
-                        let wheel_sz = egui::vec2(176.0, 176.0);
+                        let wheel_sz = egui::vec2(172.0, 172.0);
                         let (rect, resp) =
                             ui.allocate_exact_size(wheel_sz, egui::Sense::click_and_drag());
                         ui.painter().image(
@@ -730,7 +617,6 @@ impl RustyToysApp {
                             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                             egui::Color32::WHITE,
                         );
-
                         let center = rect.center();
                         let radius = wheel_sz.x * 0.5 - 3.0;
                         if (resp.clicked() || resp.dragged())
@@ -749,8 +635,6 @@ impl RustyToysApp {
                             self.active_color = Rgb::from_hsv(self.active_hsv);
                             self.hex_input = self.active_color.to_hex();
                         }
-
-                        // Draw crisp thumb ring on the wheel
                         let rad_ang = self.active_hsv.h.to_radians();
                         let r_dist = (self.active_hsv.s / 100.0) * radius;
                         let thumb = egui::pos2(
@@ -768,7 +652,7 @@ impl RustyToysApp {
                             egui::Stroke::new(1.0_f32, egui::Color32::BLACK),
                         );
 
-                        ui.add_space(8.0);
+                        ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new("Brightness").size(12.0).color(MUTED_TEXT));
                             if ui
@@ -796,11 +680,9 @@ impl RustyToysApp {
                     });
                 });
 
-            // RIGHT: PowerToys Color Format Cards (1-click Copy)
             let visible = self.config.color_picker_visible_formats.clone();
             let with_hash = self.config.color_picker_hex_with_hash;
             let mut copy_req: Option<(String, &'static str)> = None;
-
             egui::ScrollArea::vertical().show(&mut cols[1], |ui| {
                 for fmt in visible {
                     let val = self.active_color.format(fmt, with_hash);
@@ -832,7 +714,6 @@ impl RustyToysApp {
                     ui.add_space(5.0);
                 }
             });
-
             if let Some((text, label)) = copy_req {
                 self.copy_to_clipboard(&text, label);
             }
@@ -844,64 +725,22 @@ impl RustyToysApp {
         settings_card(
             ui,
             "Activation Behavior (Win + Shift + C)",
-            "Choose what happens when you press the Color Picker shortcut.",
+            "Choose what happens when you press Win + Shift + C.",
             |ui| {
                 egui::ComboBox::from_id_salt("cp_act")
                     .selected_text(match self.config.color_picker_activation {
                         ColorActivationAction::PickAndOpenEditor => "Pick a color and open editor",
-                        ColorActivationAction::PickOnly => "Only pick a color (copy directly)",
+                        ColorActivationAction::PickOnly => "Only pick a color (0 GUI RAM!)",
                         ColorActivationAction::OpenEditorOnly => "Open editor only",
                     })
                     .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_value(
-                                &mut self.config.color_picker_activation,
-                                ColorActivationAction::PickAndOpenEditor,
-                                "Pick a color and open editor",
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                        if ui
-                            .selectable_value(
-                                &mut self.config.color_picker_activation,
-                                ColorActivationAction::PickOnly,
-                                "Only pick a color (copy directly)",
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                        if ui
-                            .selectable_value(
-                                &mut self.config.color_picker_activation,
-                                ColorActivationAction::OpenEditorOnly,
-                                "Open editor only",
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                    });
-            },
-        );
-
-        settings_card(
-            ui,
-            "Default Copied Color Format",
-            "Format automatically copied to clipboard upon picking.",
-            |ui| {
-                egui::ComboBox::from_id_salt("cp_def_fmt")
-                    .selected_text(self.config.color_picker_default_format.label())
-                    .show_ui(ui, |ui| {
-                        for fmt in ColorFormat::ALL {
+                        for (val, text) in [
+                            (ColorActivationAction::PickAndOpenEditor, "Pick a color and open editor"),
+                            (ColorActivationAction::PickOnly, "Only pick a color (0 GUI RAM!)"),
+                            (ColorActivationAction::OpenEditorOnly, "Open editor only"),
+                        ] {
                             if ui
-                                .selectable_value(
-                                    &mut self.config.color_picker_default_format,
-                                    fmt,
-                                    fmt.label(),
-                                )
+                                .selectable_value(&mut self.config.color_picker_activation, val, text)
                                 .changed()
                             {
                                 changed = true;
@@ -910,21 +749,32 @@ impl RustyToysApp {
                     });
             },
         );
+        settings_card(ui, "Default Copied Format", "Auto-copied on click.", |ui| {
+            egui::ComboBox::from_id_salt("cp_def_fmt")
+                .selected_text(self.config.color_picker_default_format.label())
+                .show_ui(ui, |ui| {
+                    for fmt in ColorFormat::ALL {
+                        if ui
+                            .selectable_value(
+                                &mut self.config.color_picker_default_format,
+                                fmt,
+                                fmt.label(),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    }
+                });
+        });
+        settings_card(ui, "Include leading # in HEX", "Toggle #RRGGBB vs rrggbb.", |ui| {
+            if fluent_toggle(ui, &mut self.config.color_picker_hex_with_hash).changed() {
+                changed = true;
+            }
+        });
 
-        settings_card(
-            ui,
-            "Include leading # in HEX",
-            "Toggle between #RRGGBB and bare rrggbb (PowerToys %Rex%Grx%Blx).",
-            |ui| {
-                if fluent_toggle(ui, &mut self.config.color_picker_hex_with_hash).changed() {
-                    changed = true;
-                }
-            },
-        );
-
-        ui.add_space(6.0);
-        ui.strong("Visible Color Formats in Editor (All 16 PowerToys v2.1 Formats)");
-        ui.add_space(6.0);
+        ui.strong("Visible Formats (16 PowerToys v2.1 Color Spaces)");
+        ui.add_space(4.0);
         egui::ScrollArea::vertical().show(ui, |ui| {
             for fmt in ColorFormat::ALL {
                 let mut vis = self.config.is_format_visible(fmt);
@@ -937,122 +787,6 @@ impl RustyToysApp {
                 });
             }
         });
-
-        if changed {
-            self.save_config();
-        }
-    }
-
-    fn render_awake(&mut self, ui: &mut egui::Ui) {
-        page_header(ui, "Awake", "Keep your PC awake on demand without altering your Windows power plan.");
-        let mut changed = false;
-
-        let mut is_indef = matches!(self.config.awake_mode, AwakeMode::Indefinite);
-        settings_card(
-            ui,
-            "Keep Awake Indefinitely",
-            "Prevents Windows from sleeping until turned off.",
-            |ui| {
-                if fluent_toggle(ui, &mut is_indef).changed() {
-                    self.config.awake_mode = if is_indef {
-                        AwakeMode::Indefinite
-                    } else {
-                        AwakeMode::Off
-                    };
-                    changed = true;
-                }
-            },
-        );
-
-        settings_card(
-            ui,
-            "Keep Screen On",
-            "Also prevent monitors from turning off while Awake is active.",
-            |ui| {
-                if fluent_toggle(ui, &mut self.config.awake_keep_display_on).changed() {
-                    changed = true;
-                }
-            },
-        );
-
-        if changed {
-            self.save_config();
-        }
-    }
-
-    fn render_light_switch(&mut self, ui: &mut egui::Ui) {
-        page_header(ui, "Light Switch", "Instantly switch Windows 11 System & Apps between Dark and Light mode.");
-        let mut changed = false;
-        settings_card(ui, "Enable Light Switch Shortcut", "Global shortcut: Win + Ctrl + Shift + D", |ui| {
-            keycap_row(ui, &["Win", "Ctrl", "Shift", "D"]);
-            if fluent_toggle(ui, &mut self.config.light_switch_enabled).changed() {
-                changed = true;
-            }
-        });
-        if ui.button("Toggle Windows Dark / Light Theme Now").clicked() {
-            match toggle_windows_light_dark() {
-                Ok(is_light) => self.show_toast(format!(
-                    "Windows theme switched to {}",
-                    if is_light { "Light" } else { "Dark" }
-                )),
-                Err(e) => self.show_toast(e),
-            }
-        }
-        if changed {
-            self.save_config();
-        }
-    }
-
-    fn render_screen_ruler(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        page_header(
-            ui,
-            "Screen Ruler (Measure Tool)",
-            "Measure pixel bounds with live edge-detection crosshairs (#FF4500) or drag a rectangle.",
-        );
-        let mut changed = false;
-        settings_card(ui, "Enable Screen Ruler", "Click while measuring to copy W x H to clipboard.", |ui| {
-            keycap_row(ui, &["Win", "Ctrl", "Shift", "M"]);
-            if ui.button("Launch Ruler").clicked() {
-                self.trigger_screen_ruler(ctx);
-            }
-            if fluent_toggle(ui, &mut self.config.screen_ruler_enabled).changed() {
-                changed = true;
-            }
-        });
-        settings_card(
-            ui,
-            "Edge Detection Pixel Tolerance",
-            "Per-channel RGB delta threshold (PowerToys default: 30).",
-            |ui| {
-                if ui
-                    .add(egui::Slider::new(&mut self.config.screen_ruler_tolerance, 5..=120))
-                    .changed()
-                {
-                    changed = true;
-                }
-            },
-        );
-        if !self.last_measurement.is_empty() {
-            ui.add_space(6.0);
-            ui.monospace(format!("Last copied measurement: {}", self.last_measurement));
-        }
-        if changed {
-            self.save_config();
-        }
-    }
-
-    fn render_shortcut_guide(&mut self, ui: &mut egui::Ui) {
-        page_header(ui, "Shortcut Guide", "Full-screen cheat-sheet overlay for Windows 11 & RustyToys shortcuts.");
-        let mut changed = false;
-        settings_card(ui, "Enable Shortcut Guide", "Press Win + Shift + / anywhere.", |ui| {
-            keycap_row(ui, &["Win", "Shift", "/"]);
-            if ui.button("Show Overlay").clicked() {
-                dispatch_shortcut_guide();
-            }
-            if fluent_toggle(ui, &mut self.config.shortcut_guide_enabled).changed() {
-                changed = true;
-            }
-        });
         if changed {
             self.save_config();
         }
@@ -1062,7 +796,7 @@ impl RustyToysApp {
         page_header(
             ui,
             "Always On Top",
-            "Pin any window above other windows using your local PowerToys shortcut (Win + ~ or Win + Ctrl + T).",
+            "Pins active window with exact PowerToys pin/unpin WAV sounds and configurable border thickness.",
         );
         let mut changed = false;
         settings_card(ui, "Enable Always On Top", "Supports both Win + ~ and Win + Ctrl + T.", |ui| {
@@ -1071,7 +805,7 @@ impl RustyToysApp {
                 changed = true;
             }
         });
-        settings_card(ui, "Show Colored Window Border", "Tints the Windows 11 DWM border while pinned.", |ui| {
+        settings_card(ui, "Show Colored Window Border", "Click-through rounded frame tracking the pinned window.", |ui| {
             let mut col = egui::Color32::from_rgb(
                 self.config.always_on_top_color[0],
                 self.config.always_on_top_color[1],
@@ -1085,7 +819,23 @@ impl RustyToysApp {
                 changed = true;
             }
         });
-        settings_card(ui, "Play Sound on Pin / Unpin", "Plays a subtle chime when toggling.", |ui| {
+        settings_card(ui, "Border Thickness (px)", "1 px uses native DWM; 2-16 px renders a rounded frame.", |ui| {
+            if ui
+                .add(egui::Slider::new(&mut self.config.always_on_top_thickness, 1..=16))
+                .changed()
+            {
+                changed = true;
+            }
+        });
+        settings_card(ui, "Border Opacity (%)", "PowerToys default: 84-88%", |ui| {
+            if ui
+                .add(egui::Slider::new(&mut self.config.always_on_top_opacity_pct, 25..=100))
+                .changed()
+            {
+                changed = true;
+            }
+        });
+        settings_card(ui, "Play PowerToys Pin / Unpin Sound", "Uses Speech On.wav / Speech Sleep.wav (exact AlwaysOnTop.exe sounds).", |ui| {
             if fluent_toggle(ui, &mut self.config.always_on_top_sound).changed() {
                 changed = true;
             }
@@ -1098,19 +848,19 @@ impl RustyToysApp {
     fn render_find_my_mouse(&mut self, ui: &mut egui::Ui) {
         page_header(
             ui,
-            "Find My Mouse",
-            "Smooth 500ms animated 9x zoom-in spotlight locating your cursor across monitors.",
+            "Find My Mouse (144Hz Dirty-Rect Engine)",
+            "Updates only the small cursor bounding rect via UpdateLayeredWindowIndirect (~60x faster).",
         );
         let mut changed = false;
-        settings_card(ui, "Enable Find My Mouse", "Also triggerable via Win + Shift + F.", |ui| {
+        settings_card(ui, "Enable Find My Mouse", "Trigger via 2x Left Ctrl, Shake, or Win+Shift+F.", |ui| {
             if ui.button("Test Spotlight").clicked() {
-                self.trigger_find_my_mouse();
+                dispatch_find_my_mouse();
             }
             if fluent_toggle(ui, &mut self.config.find_my_mouse_enabled).changed() {
                 changed = true;
             }
         });
-        settings_card(ui, "Activation Method", "Works even over elevated windows like Task Manager.", |ui| {
+        settings_card(ui, "Activation Method", "UIPI-safe — works over elevated apps.", |ui| {
             egui::ComboBox::from_id_salt("fmm_act")
                 .selected_text(match self.config.find_my_mouse_activation {
                     FindMouseActivation::DoubleLeftCtrl => "Press Left Ctrl twice",
@@ -1118,39 +868,21 @@ impl RustyToysApp {
                     FindMouseActivation::ShortcutOnly => "Win + Shift + F only",
                 })
                 .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_value(
-                            &mut self.config.find_my_mouse_activation,
-                            FindMouseActivation::DoubleLeftCtrl,
-                            "Press Left Ctrl twice",
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    if ui
-                        .selectable_value(
-                            &mut self.config.find_my_mouse_activation,
-                            FindMouseActivation::ShakeMouse,
-                            "Shake mouse",
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    if ui
-                        .selectable_value(
-                            &mut self.config.find_my_mouse_activation,
-                            FindMouseActivation::ShortcutOnly,
-                            "Win + Shift + F only",
-                        )
-                        .changed()
-                    {
-                        changed = true;
+                    for (v, lbl) in [
+                        (FindMouseActivation::DoubleLeftCtrl, "Press Left Ctrl twice"),
+                        (FindMouseActivation::ShakeMouse, "Shake mouse"),
+                        (FindMouseActivation::ShortcutOnly, "Win + Shift + F only"),
+                    ] {
+                        if ui
+                            .selectable_value(&mut self.config.find_my_mouse_activation, v, lbl)
+                            .changed()
+                        {
+                            changed = true;
+                        }
                     }
                 });
         });
-        settings_card(ui, "Spotlight Radius (px)", "PowerToys default: 100 px", |ui| {
+        settings_card(ui, "Spotlight Radius (px)", "Clear inner circle radius.", |ui| {
             if ui
                 .add(egui::Slider::new(&mut self.config.find_my_mouse_radius, 50..=260))
                 .changed()
@@ -1158,7 +890,7 @@ impl RustyToysApp {
                 changed = true;
             }
         });
-        settings_card(ui, "Overlay Opacity (%)", "PowerToys default: 50%", |ui| {
+        settings_card(ui, "Backdrop Darkness (%)", "Default: 50%", |ui| {
             if ui
                 .add(egui::Slider::new(&mut self.config.find_my_mouse_opacity_pct, 15..=90))
                 .changed()
@@ -1166,9 +898,17 @@ impl RustyToysApp {
                 changed = true;
             }
         });
-        settings_card(ui, "Zoom-in Animation Duration (ms)", "PowerToys default: 500 ms", |ui| {
+        settings_card(ui, "Zoom-in Animation Duration (ms)", "Lower = snappier (40 ms = near-instant).", |ui| {
             if ui
-                .add(egui::Slider::new(&mut self.config.find_my_mouse_anim_ms, 150..=1200))
+                .add(egui::Slider::new(&mut self.config.find_my_mouse_anim_ms, 40..=600))
+                .changed()
+            {
+                changed = true;
+            }
+        });
+        settings_card(ui, "Initial Zoom Multiplier", "Starting zoom factor before easing in.", |ui| {
+            if ui
+                .add(egui::Slider::new(&mut self.config.find_my_mouse_initial_zoom, 1.0..=9.0))
                 .changed()
             {
                 changed = true;
@@ -1179,28 +919,122 @@ impl RustyToysApp {
         }
     }
 
-    fn render_mouse_extras(&mut self, ui: &mut egui::Ui) {
-        page_header(ui, "Mouse Crosshairs, Highlighter & Cursor Wrap", "Additional PowerToys mouse utilities.");
-        let mut cross = is_crosshairs_active();
-        settings_card(ui, "Mouse Pointer Crosshairs", "Full-screen crosshairs centered on cursor.", |ui| {
-            keycap_row(ui, &["Win", "Alt", "P"]);
-            if fluent_toggle(ui, &mut cross).changed() {
-                let _ = toggle_mouse_crosshairs();
-            }
-        });
-
-        let mut high = is_highlighter_active();
-        settings_card(ui, "Mouse Highlighter", "Displays fading gold/blue circles when you click.", |ui| {
-            keycap_row(ui, &["Win", "Shift", "H"]);
-            if fluent_toggle(ui, &mut high).changed() {
-                let _ = toggle_mouse_highlighter();
-            }
-        });
-
+    fn render_mouse_highlighter(&mut self, ui: &mut egui::Ui) {
+        page_header(
+            ui,
+            "Mouse Highlighter",
+            "144Hz dirty-rect click highlighter with customizable colors, opacity, style, and easing smoothness.",
+        );
         let mut changed = false;
-        settings_card(ui, "Cursor Wrap", "Wraps mouse cursor seamlessly across virtual desktop edges.", |ui| {
-            keycap_row(ui, &["Win", "Alt", "U"]);
-            if fluent_toggle(ui, &mut self.config.cursor_wrap_enabled).changed() {
+        let mut live_active = is_highlighter_active();
+
+        settings_card(ui, "Toggle Active Session Now", "Press Win + Shift + H anywhere to toggle while working.", |ui| {
+            keycap_row(ui, &["Win", "Shift", "H"]);
+            if fluent_toggle(ui, &mut live_active).changed() {
+                let _ = toggle_mouse_highlighter(current_cfg);
+            }
+        });
+
+        settings_card(ui, "Left-Click & Right-Click Colors", "Customize primary and secondary click colors.", |ui| {
+            let mut r_col = egui::Color32::from_rgb(
+                self.config.highlighter_right_color[0],
+                self.config.highlighter_right_color[1],
+                self.config.highlighter_right_color[2],
+            );
+            if ui.color_edit_button_srgba(&mut r_col).changed() {
+                self.config.highlighter_right_color = [r_col.r(), r_col.g(), r_col.b()];
+                changed = true;
+            }
+            ui.label("Right:");
+            let mut l_col = egui::Color32::from_rgb(
+                self.config.highlighter_left_color[0],
+                self.config.highlighter_left_color[1],
+                self.config.highlighter_left_color[2],
+            );
+            if ui.color_edit_button_srgba(&mut l_col).changed() {
+                self.config.highlighter_left_color = [l_col.r(), l_col.g(), l_col.b()];
+                changed = true;
+            }
+            ui.label("Left:");
+        });
+
+        settings_card(ui, "Highlight Visual Style", "Choose disc, soft glow, or expanding ripple ring.", |ui| {
+            egui::ComboBox::from_id_salt("mh_style")
+                .selected_text(self.config.highlighter_style.label())
+                .show_ui(ui, |ui| {
+                    for st in HighlighterStyle::ALL {
+                        if ui
+                            .selectable_value(&mut self.config.highlighter_style, st, st.label())
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    }
+                });
+        });
+
+        settings_card(ui, "Highlight Opacity (%)", "Peak alpha on click.", |ui| {
+            if ui
+                .add(egui::Slider::new(&mut self.config.highlighter_opacity_pct, 10..=100))
+                .changed()
+            {
+                changed = true;
+            }
+        });
+
+        settings_card(ui, "Highlight Radius (px)", "Base click circle size.", |ui| {
+            if ui
+                .add(egui::Slider::new(&mut self.config.highlighter_radius, 10..=100))
+                .changed()
+            {
+                changed = true;
+            }
+        });
+
+        settings_card(ui, "Fade Duration (ms)", "How long each click ripple lingers.", |ui| {
+            if ui
+                .add(egui::Slider::new(&mut self.config.highlighter_fade_ms, 120..=1600))
+                .changed()
+            {
+                changed = true;
+            }
+        });
+
+        settings_card(
+            ui,
+            "Animation Easing Smoothness",
+            "1 = Linear, 2 = Smooth Quadratic, 3 = Silky Cubic, 4 = Snappy Quartic.",
+            |ui| {
+                if ui
+                    .add(egui::Slider::new(&mut self.config.highlighter_smoothness, 1..=4))
+                    .changed()
+                {
+                    changed = true;
+                }
+            },
+        );
+
+        if changed {
+            self.save_config();
+        }
+    }
+
+    fn render_awake(&mut self, ui: &mut egui::Ui) {
+        page_header(ui, "Awake", "Prevent Windows from sleeping without touching your power plan.");
+        let mut changed = false;
+        let mut is_indef = matches!(self.config.awake_mode, AwakeMode::Indefinite);
+        settings_card(ui, "Keep Awake Indefinitely", "Enforced by rustytoysd.exe in the background.", |ui| {
+            if fluent_toggle(ui, &mut is_indef).changed() {
+                self.config.awake_mode = if is_indef {
+                    AwakeMode::Indefinite
+                } else {
+                    AwakeMode::Off
+                };
+                changed = true;
+            }
+        });
+        settings_card(ui, "Keep Screen On", "Also keep monitors awake.", |ui| {
+            if fluent_toggle(ui, &mut self.config.awake_keep_display_on).changed() {
                 changed = true;
             }
         });
@@ -1209,26 +1043,84 @@ impl RustyToysApp {
         }
     }
 
-    fn render_text_extractor(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        page_header(
-            ui,
-            "Text Extractor",
-            "Snip any region of your screen to copy text via native Windows.Media.Ocr.",
-        );
+    fn render_light_switch(&mut self, ui: &mut egui::Ui) {
+        page_header(ui, "Light Switch", "Flip Windows 11 System & Apps between Dark and Light mode.");
+        let mut changed = false;
+        settings_card(ui, "Enable Light Switch Shortcut", "Win + Ctrl + Shift + D", |ui| {
+            keycap_row(ui, &["Win", "Ctrl", "Shift", "D"]);
+            if fluent_toggle(ui, &mut self.config.light_switch_enabled).changed() {
+                changed = true;
+            }
+        });
+        if ui.button("Toggle Windows Dark / Light Theme Now").clicked() {
+            match toggle_windows_light_dark() {
+                Ok(light) => self.show_toast(format!(
+                    "Windows theme switched to {}",
+                    if light { "Light" } else { "Dark" }
+                )),
+                Err(e) => self.show_toast(e),
+            }
+        }
+        if changed {
+            self.save_config();
+        }
+    }
+
+    fn render_screen_ruler(&mut self, ui: &mut egui::Ui) {
+        page_header(ui, "Screen Ruler", "Live edge-detection crosshairs (#FF4500) & rectangular pixel ruler.");
+        let mut changed = false;
+        settings_card(ui, "Enable Screen Ruler", "Click while measuring to copy W x H to clipboard.", |ui| {
+            keycap_row(ui, &["Win", "Ctrl", "Shift", "M"]);
+            if ui.button("Launch Ruler").clicked() {
+                dispatch_screen_ruler();
+            }
+            if fluent_toggle(ui, &mut self.config.screen_ruler_enabled).changed() {
+                changed = true;
+            }
+        });
+        settings_card(ui, "Edge Detection Pixel Tolerance", "Default: 30", |ui| {
+            if ui
+                .add(egui::Slider::new(&mut self.config.screen_ruler_tolerance, 5..=120))
+                .changed()
+            {
+                changed = true;
+            }
+        });
+        if changed {
+            self.save_config();
+        }
+    }
+
+    fn render_shortcut_guide(&mut self, ui: &mut egui::Ui) {
+        page_header(ui, "Shortcut Guide", "Full-screen cheat-sheet overlay for Windows 11 & RustyToys.");
+        let mut changed = false;
+        settings_card(ui, "Enable Shortcut Guide", "Win + Shift + /", |ui| {
+            keycap_row(ui, &["Win", "Shift", "/"]);
+            if ui.button("Show Overlay").clicked() {
+                dispatch_shortcut_guide();
+            }
+            if fluent_toggle(ui, &mut self.config.shortcut_guide_enabled).changed() {
+                changed = true;
+            }
+        });
+        if changed {
+            self.save_config();
+        }
+    }
+
+    fn render_text_extractor(&mut self, ui: &mut egui::Ui) {
+        page_header(ui, "Text Extractor", "Snip any screen area to copy text via native Windows.Media.Ocr.");
         let mut changed = false;
         settings_card(ui, "Enable Text Extractor", "Copies recognized text straight to clipboard.", |ui| {
             keycap_row(ui, &["Win", "Shift", "T"]);
-            if ui
-                .add_enabled(!self.ocr_busy, egui::Button::new("Snip Text Now"))
-                .clicked()
-            {
-                self.trigger_text_extractor(ctx);
+            if ui.button("Snip Text Now").clicked() {
+                dispatch_text_extractor();
             }
             if fluent_toggle(ui, &mut self.config.text_extractor_enabled).changed() {
                 changed = true;
             }
         });
-        settings_card(ui, "Join OCR Lines Into Single Line", "Collapse line breaks when copying paragraphs.", |ui| {
+        settings_card(ui, "Join OCR Lines Into Single Line", "Collapse line breaks.", |ui| {
             if fluent_toggle(ui, &mut self.config.text_extractor_single_line).changed() {
                 changed = true;
             }
@@ -1236,24 +1128,33 @@ impl RustyToysApp {
         if changed {
             self.save_config();
         }
-
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.strong("Last Extracted Text");
-            if !self.last_ocr_text.is_empty() && ui.button("Copy").clicked() {
-                let t = self.last_ocr_text.clone();
-                self.copy_to_clipboard(&t, "OCR");
-            }
-        });
-        ui.add_space(4.0);
+        ui.add_space(6.0);
+        ui.label("Scratchpad (paste with Ctrl+V to verify OCR):");
         ui.add_sized(
-            egui::vec2(ui.available_width(), 200.0),
+            egui::vec2(ui.available_width(), 180.0),
             egui::TextEdit::multiline(&mut self.last_ocr_text).font(egui::TextStyle::Monospace),
         );
     }
 
     fn render_file_locksmith(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        page_header(ui, "File Locksmith", "Find which processes are locking a file or directory and terminate them.");
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("File Locksmith").size(22.0).strong().color(egui::Color32::WHITE));
+            if self.compact_popup {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("All Settings").clicked() {
+                        self.compact_popup = false;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(880.0, 610.0)));
+                    }
+                });
+            }
+        });
+        ui.label(
+            egui::RichText::new("Right-click any file/folder in Explorer -> 'Unlock with File Locksmith', or pick below.")
+                .size(12.5)
+                .color(MUTED_TEXT),
+        );
+        ui.add_space(10.0);
+
         ui.horizontal(|ui| {
             if ui.button("Select File...").clicked()
                 && let Some(p) = rfd::FileDialog::new().pick_file()
@@ -1274,12 +1175,12 @@ impl RustyToysApp {
 
         if let Some(ref t) = self.locksmith_target {
             ui.add_space(6.0);
-            ui.monospace(format!("Inspecting: {}", t.display()));
+            ui.monospace(format!("Target: {}", t.display()));
         }
         ui.add_space(8.0);
 
         if self.locksmith_busy {
-            ui.label("Querying Windows Restart Manager...");
+            ui.label("Scanning with Windows Restart Manager...");
             return;
         }
         if self.locksmith_results.is_empty() {
@@ -1320,7 +1221,7 @@ impl RustyToysApp {
     }
 
     fn render_image_resizer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        page_header(ui, "Image Resizer", "Batch resize images using your snapshotted PowerToys presets.");
+        page_header(ui, "Image Resizer", "Batch resize images via Explorer right-click or file picker.");
         ui.horizontal(|ui| {
             if ui.button("Add Images...").clicked()
                 && let Some(files) = rfd::FileDialog::new()
@@ -1347,14 +1248,14 @@ impl RustyToysApp {
         });
 
         if self.resizer_preset == ResizePreset::Custom {
-            settings_card(ui, "Custom Dimensions (px)", "Snapshotted default: 135 x 89", |ui| {
+            settings_card(ui, "Custom Dimensions (px)", "Default: 135 x 89", |ui| {
                 ui.add(egui::DragValue::new(&mut self.resizer_custom_w).range(16..=8192).prefix("W: "));
                 ui.add(egui::DragValue::new(&mut self.resizer_custom_h).range(16..=8192).prefix("H: "));
             });
         }
 
         let keep = &mut self.resizer_keep_aspect;
-        settings_card(ui, "Preserve Aspect Ratio", "Fit within target dimensions without stretching.", |ui| {
+        settings_card(ui, "Preserve Aspect Ratio", "Fit within target dimensions.", |ui| {
             let _ = fluent_toggle(ui, keep);
         });
 
@@ -1393,7 +1294,7 @@ impl RustyToysApp {
     }
 
     fn render_power_rename(&mut self, ui: &mut egui::Ui) {
-        page_header(ui, "PowerRename", "Bulk regex & plain-text rename with live diff preview and 1-click Undo.");
+        page_header(ui, "PowerRename", "Bulk regex & plain-text rename with live preview and Undo.");
         ui.horizontal(|ui| {
             if ui.button("Select Files...").clicked()
                 && let Some(files) = rfd::FileDialog::new().pick_files()
@@ -1413,7 +1314,8 @@ impl RustyToysApp {
             if !self.rename_last_undo.is_empty() && ui.button("Undo Last Rename").clicked() {
                 match undo_renames(&self.rename_last_undo) {
                     Ok(n) => {
-                        self.rename_files = self.rename_last_undo.iter().map(|(o, _)| o.clone()).collect();
+                        self.rename_files =
+                            self.rename_last_undo.iter().map(|(o, _)| o.clone()).collect();
                         self.rename_last_undo.clear();
                         self.show_toast(format!("Reverted {n} file(s)"));
                     }
@@ -1430,14 +1332,14 @@ impl RustyToysApp {
             .inner_margin(12.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("Search for:");
+                    ui.label("Search:");
                     ui.text_edit_singleline(&mut self.rename_opts.search);
-                    ui.label("Replace with:");
+                    ui.label("Replace:");
                     ui.text_edit_singleline(&mut self.rename_opts.replace);
                 });
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut self.rename_opts.use_regex, "Use Regex");
+                    ui.checkbox(&mut self.rename_opts.use_regex, "Regex");
                     ui.checkbox(&mut self.rename_opts.match_all, "Match All");
                     ui.checkbox(&mut self.rename_opts.case_sensitive, "Case Sensitive");
                     ui.checkbox(&mut self.rename_opts.enumerate, "Enumerate (1), (2)");
@@ -1471,7 +1373,7 @@ impl RustyToysApp {
                 let changed_n = plans.iter().filter(|p| p.changed).count();
                 ui.horizontal(|ui| {
                     ui.label(format!(
-                        "{} file(s) loaded  |  {} will be renamed",
+                        "{} file(s)  |  {} will be renamed",
                         plans.len(),
                         changed_n
                     ));
@@ -1524,236 +1426,54 @@ impl RustyToysApp {
             }
         }
     }
-
-    fn render_hosts_editor(&mut self, ui: &mut egui::Ui) {
-        page_header(
-            ui,
-            "Hosts File Viewer & Editor",
-            "Structured view of C:\\Windows\\System32\\drivers\\etc\\hosts.",
-        );
-        ui.horizontal(|ui| {
-            ui.label("Filter:");
-            ui.text_edit_singleline(&mut self.hosts_filter);
-            if ui.button("Reload System Hosts").clicked() {
-                match read_system_hosts() {
-                    Ok(list) => self.hosts_entries = list,
-                    Err(e) => self.show_toast(e),
-                }
-            }
-            if ui.button("+ Add Entry").clicked() {
-                self.hosts_entries.push(HostEntry {
-                    enabled: true,
-                    ip: "127.0.0.1".into(),
-                    hosts: "example.local".into(),
-                    comment: String::new(),
-                });
-            }
-            if ui.button("Copy Formatted Hosts").clicked() {
-                let out = crate::win32::systools::serialize_hosts_entries(&self.hosts_entries);
-                self.copy_to_clipboard(&out, "hosts content");
-            }
-        });
-        ui.add_space(8.0);
-
-        let q = self.hosts_filter.to_lowercase();
-        let mut delete_idx: Option<usize> = None;
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for (i, entry) in self.hosts_entries.iter_mut().enumerate() {
-                if !q.is_empty()
-                    && !entry.ip.to_lowercase().contains(&q)
-                    && !entry.hosts.to_lowercase().contains(&q)
-                    && !entry.comment.to_lowercase().contains(&q)
-                {
-                    continue;
-                }
-                egui::Frame::NONE
-                    .fill(CARD_BG)
-                    .stroke(egui::Stroke::new(1.0_f32, CARD_BORDER))
-                    .corner_radius(6.0)
-                    .inner_margin(8.0)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let _ = fluent_toggle(ui, &mut entry.enabled);
-                            ui.add(egui::TextEdit::singleline(&mut entry.ip).desired_width(120.0));
-                            ui.add(egui::TextEdit::singleline(&mut entry.hosts).desired_width(200.0));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut entry.comment)
-                                    .hint_text("comment")
-                                    .desired_width(120.0),
-                            );
-                            if ui.small_button("X").clicked() {
-                                delete_idx = Some(i);
-                            }
-                        });
-                    });
-                ui.add_space(4.0);
-            }
-        });
-        if let Some(idx) = delete_idx {
-            self.hosts_entries.remove(idx);
-        }
-    }
-
-    fn render_env_vars(&mut self, ui: &mut egui::Ui) {
-        page_header(ui, "Environment Variables", "Inspect active environment variables and split PATH entries cleanly.");
-        ui.horizontal(|ui| {
-            ui.label("Filter:");
-            ui.text_edit_singleline(&mut self.env_filter);
-        });
-        ui.add_space(8.0);
-
-        let q = self.env_filter.to_lowercase();
-        let mut vars: Vec<(String, String)> = std::env::vars()
-            .filter(|(k, v)| {
-                q.is_empty()
-                    || k.to_lowercase().contains(&q)
-                    || v.to_lowercase().contains(&q)
-            })
-            .collect();
-        vars.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
-
-        let mut copy_req: Option<(String, String)> = None;
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for (k, v) in vars {
-                if k.eq_ignore_ascii_case("PATH") {
-                    egui::Frame::NONE
-                        .fill(CARD_BG)
-                        .stroke(egui::Stroke::new(1.0_f32, CARD_BORDER))
-                        .corner_radius(7.0)
-                        .inner_margin(10.0)
-                        .show(ui, |ui| {
-                            ui.collapsing(egui::RichText::new("PATH (click to view split entries)").strong(), |ui| {
-                                for item in v.split(';').filter(|s| !s.is_empty()) {
-                                    ui.monospace(item);
-                                }
-                            });
-                        });
-                } else {
-                    settings_card(ui, &k, &v, |ui| {
-                        if ui.small_button("Copy").clicked() {
-                            copy_req = Some((v.clone(), k.clone()));
-                        }
-                    });
-                }
-            }
-        });
-        if let Some((val, key)) = copy_req {
-            self.copy_to_clipboard(&val, &key);
-        }
-    }
-
-    fn render_registry_preview(&mut self, ui: &mut egui::Ui) {
-        page_header(ui, "Registry Preview", "Open and inspect .reg files as a clean key/value tree before applying.");
-        ui.horizontal(|ui| {
-            if ui.button("Open .reg File...").clicked()
-                && let Some(p) = rfd::FileDialog::new().add_filter("Registry", &["reg"]).pick_file()
-            {
-                if let Ok(bytes) = std::fs::read(&p) {
-                    // Handle both UTF-16LE (standard regedit export) and UTF-8
-                    let text = if bytes.starts_with(&[0xFF, 0xFE]) {
-                        let u16s: Vec<u16> = bytes[2..]
-                            .chunks_exact(2)
-                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                            .collect();
-                        String::from_utf16_lossy(&u16s)
-                    } else {
-                        String::from_utf8_lossy(&bytes).into_owned()
-                    };
-                    self.reg_sections = parse_reg_content(&text);
-                    self.reg_raw = text;
-                    self.reg_path = Some(p);
-                }
-            }
-            if let Some(ref p) = self.reg_path {
-                ui.monospace(p.display().to_string());
-            }
-        });
-        ui.add_space(8.0);
-
-        ui.columns(2, |cols| {
-            cols[0].strong("Parsed Registry Keys");
-            cols[0].add_space(4.0);
-            egui::ScrollArea::vertical().id_salt("reg_tree").show(&mut cols[0], |ui| {
-                for sec in &self.reg_sections {
-                    ui.collapsing(egui::RichText::new(&sec.key_path).color(ACCENT_CYAN), |ui| {
-                        for (name, val) in &sec.values {
-                            ui.horizontal(|ui| {
-                                ui.strong(name);
-                                ui.monospace(val);
-                            });
-                        }
-                    });
-                }
-            });
-
-            cols[1].strong("Raw .reg Content");
-            cols[1].add_space(4.0);
-            if cols[1]
-                .add_sized(
-                    egui::vec2(cols[1].available_width(), 320.0),
-                    egui::TextEdit::multiline(&mut self.reg_raw).font(egui::TextStyle::Monospace),
-                )
-                .changed()
-            {
-                self.reg_sections = parse_reg_content(&self.reg_raw);
-            }
-        });
-    }
 }
 
 impl eframe::App for RustyToysApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Intercept window [X] button -> hide to Windows System Tray when minimize_to_tray is ON!
-        if ctx.input(|i| i.viewport().close_requested()) && self.config.minimize_to_tray && !self.allow_quit {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        self.poll_workers();
+
+        if !self.compact_popup {
+            egui::SidePanel::left("winui_sidebar")
+                .resizable(false)
+                .exact_width(196.0)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(BG_MICA)
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(45, 45, 45))),
+                )
+                .show(ctx, |ui| {
+                    self.render_sidebar(ui);
+                });
         }
-
-        self.poll_events(ctx);
-
-        egui::SidePanel::left("winui_sidebar")
-            .resizable(false)
-            .exact_width(196.0)
-            .frame(
-                egui::Frame::NONE
-                    .fill(BG_MICA)
-                    .inner_margin(egui::Margin::symmetric(8, 6))
-                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(45, 45, 45))),
-            )
-            .show(ctx, |ui| {
-                self.render_sidebar(ui);
-            });
 
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
                     .fill(BG_MICA)
-                    .inner_margin(egui::Margin::symmetric(20, 16)),
+                    .inner_margin(egui::Margin::symmetric(18, 14)),
             )
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| match self.page {
-                    Page::Dashboard => self.render_dashboard(ui, ctx),
+                    Page::Dashboard => self.render_dashboard(ui),
                     Page::ColorPicker => self.render_color_picker(ui, ctx),
                     Page::Awake => self.render_awake(ui),
                     Page::LightSwitch => self.render_light_switch(ui),
-                    Page::ScreenRuler => self.render_screen_ruler(ui, ctx),
+                    Page::ScreenRuler => self.render_screen_ruler(ui),
                     Page::ShortcutGuide => self.render_shortcut_guide(ui),
                     Page::AlwaysOnTop => self.render_always_on_top(ui),
                     Page::FindMyMouse => self.render_find_my_mouse(ui),
-                    Page::MouseExtras => self.render_mouse_extras(ui),
-                    Page::TextExtractor => self.render_text_extractor(ui, ctx),
+                    Page::MouseHighlighter => self.render_mouse_highlighter(ui),
+                    Page::TextExtractor => self.render_text_extractor(ui),
                     Page::FileLocksmith => self.render_file_locksmith(ui, ctx),
                     Page::ImageResizer => self.render_image_resizer(ui, ctx),
                     Page::PowerRename => self.render_power_rename(ui),
-                    Page::HostsEditor => self.render_hosts_editor(ui),
-                    Page::EnvVars => self.render_env_vars(ui),
-                    Page::RegistryPreview => self.render_registry_preview(ui),
                 });
 
                 if let Some((ref msg, ts)) = self.toast {
-                    if ts.elapsed() < Duration::from_millis(2800) {
+                    if ts.elapsed() < Duration::from_millis(2600) {
                         egui::Area::new(egui::Id::new("fluent_toast"))
-                            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-18.0, -16.0))
+                            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -14.0))
                             .show(ctx, |ui| {
                                 egui::Frame::NONE
                                     .fill(egui::Color32::from_rgb(38, 48, 62))
@@ -1775,9 +1495,6 @@ impl eframe::App for RustyToysApp {
             });
     }
 }
-
-// WinUI 3 Fluent Design Components
-// ---------------------------------------------------------------------------
 
 fn nav_category(ui: &mut egui::Ui, title: &str) {
     ui.add_space(10.0);
@@ -1837,7 +1554,6 @@ fn settings_card(
     ui.add_space(6.0);
 }
 
-/// Custom painted Windows 11 WinUI 3 pill ToggleSwitch.
 fn fluent_toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     let desired = egui::vec2(40.0, 20.0);
     let (rect, mut resp) = ui.allocate_exact_size(desired, egui::Sense::click());
@@ -1857,10 +1573,9 @@ fn fluent_toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
         } else {
             egui::Color32::from_rgb(145, 145, 145)
         };
-        let r = 10.0;
         ui.painter().rect(
             rect,
-            r,
+            10.0,
             bg,
             egui::Stroke::new(1.2_f32, border),
             egui::StrokeKind::Inside,
@@ -1877,7 +1592,6 @@ fn fluent_toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     resp
 }
 
-/// Renders PowerToys-style elevated WinUI 3 keyboard keycaps (`[Win]` `[Shift]` `[C]`).
 fn keycap_row(ui: &mut egui::Ui, keys: &[&str]) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;

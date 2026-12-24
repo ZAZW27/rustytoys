@@ -1,24 +1,23 @@
-use crate::color::Rgb;
 use crate::config::{AppConfig, ColorActivationAction, FindMouseActivation};
+use crate::win32::integration::sibling_exe_paths;
 use crate::win32::ocr::recognize_text;
 use crate::win32::picker_overlay::{
     run_color_picker_overlay, run_screen_ruler_overlay, run_shortcut_guide_overlay,
     run_snip_overlay,
 };
-use crate::win32::screen::{cursor_pos, virtual_screen_rect};
-use crate::win32::spotlight::{
-    run_spotlight_overlay, toggle_mouse_crosshairs, toggle_mouse_highlighter,
-};
+use crate::win32::screen::cursor_pos;
+use crate::win32::spotlight::{run_spotlight_overlay, toggle_mouse_highlighter};
 use crate::win32::systools::{
-    paste_as_plain_text, toggle_always_on_top, toggle_windows_light_dark,
+    apply_awake_state, paste_as_plain_text, toggle_always_on_top, toggle_windows_light_dark,
 };
-use eframe::egui;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use std::time::{Duration, Instant, SystemTime};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
     UnregisterHotKey, VK_LCONTROL, VK_LWIN, VK_MENU, VK_OEM_2, VK_OEM_3, VK_RWIN, VK_SHIFT,
@@ -29,13 +28,17 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BringWindowToTop, CallNextHookEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
-    IDI_APPLICATION, KBDLLHOOKSTRUCT, LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostQuitMessage,
-    RegisterClassW, SW_RESTORE, SW_SHOW, SetForegroundWindow, SetTimer, SetWindowsHookExW,
-    ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    IDI_APPLICATION, KBDLLHOOKSTRUCT, LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassW, SW_RESTORE, SW_SHOW, SetForegroundWindow, SetTimer,
+    SetWindowsHookExW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu,
+    TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_CLOSE, WM_DESTROY, WM_HOTKEY,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW,
+    WS_OVERLAPPEDWINDOW,
 };
 use windows::core::PCWSTR;
+
+pub const DAEMON_WINDOW_CLASS: &str = "RustyToysDaemonWindow_v3";
+pub const DAEMON_MUTEX_NAME: &str = "Local\\RustyToysDaemonMutex_v3";
 
 const WM_TRAYICON: u32 = WM_APP + 42;
 const TIMER_POLL_ID: usize = 1;
@@ -47,9 +50,7 @@ const HK_ALWAYS_ON_TOP_TILDE: i32 = 104;
 const HK_ALWAYS_ON_TOP_STD: i32 = 105;
 const HK_SCREEN_RULER: i32 = 106;
 const HK_LIGHT_SWITCH: i32 = 107;
-const HK_CROSSHAIRS: i32 = 108;
 const HK_HIGHLIGHTER: i32 = 109;
-const HK_CURSOR_WRAP: i32 = 110;
 const HK_SHORTCUT_GUIDE: i32 = 111;
 const HK_PASTE_PLAIN: i32 = 112;
 
@@ -58,20 +59,9 @@ const CMD_COLOR_PICKER: usize = 2002;
 const CMD_TEXT_EXTRACTOR: usize = 2003;
 const CMD_SCREEN_RULER: usize = 2004;
 const CMD_FIND_MY_MOUSE: usize = 2005;
-const CMD_LIGHT_SWITCH: usize = 2006;
+const CMD_HIGHLIGHTER: usize = 2006;
+const CMD_LIGHT_SWITCH: usize = 2007;
 const CMD_EXIT: usize = 2099;
-
-/// Events pushed from the native Win32 Runner directly into the UI after background execution.
-#[derive(Debug, Clone)]
-pub enum UiNotification {
-    OpenSettings,
-    ColorPicked { rgb: Rgb, open_editor: bool, copied: String },
-    OcrExtracted(String),
-    RulerMeasured(String),
-    Toast(String),
-    CursorWrapToggled(bool),
-    ExitApp,
-}
 
 /// Pure functional state machine for detecting a clean double-tap of Left Ctrl.
 #[derive(Debug, Clone, Copy, Default)]
@@ -202,107 +192,111 @@ impl ShakeDetector {
     }
 }
 
-struct RunnerShared {
-    tx: mpsc::Sender<UiNotification>,
-    egui_ctx: Mutex<Option<egui::Context>>,
+struct DaemonState {
     live_cfg: Mutex<AppConfig>,
+    last_mtime: Mutex<Option<SystemTime>>,
     registrations: Mutex<Vec<(String, bool)>>,
     double_tap: Mutex<DoubleTapDetector>,
     shake: Mutex<ShakeDetector>,
 }
 
-static RUNNER: OnceLock<Arc<RunnerShared>> = OnceLock::new();
+static DAEMON: OnceLock<Arc<DaemonState>> = OnceLock::new();
 static OVERLAY_BUSY: AtomicBool = AtomicBool::new(false);
 static SPOTLIGHT_BUSY: AtomicBool = AtomicBool::new(false);
 static FALLBACK_CP: AtomicBool = AtomicBool::new(false);
 static FALLBACK_TE: AtomicBool = AtomicBool::new(false);
 static PREV_CP_DOWN: AtomicBool = AtomicBool::new(false);
 static PREV_TE_DOWN: AtomicBool = AtomicBool::new(false);
+static TICK_COUNTER: AtomicU32 = AtomicU32::new(0);
 
-pub fn register_egui_context(ctx: egui::Context) {
-    if let Some(r) = RUNNER.get()
-        && let Ok(mut slot) = r.egui_ctx.lock()
-    {
-        *slot = Some(ctx);
-    }
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-pub fn sync_runner_config(cfg: &AppConfig) {
-    if let Some(r) = RUNNER.get()
-        && let Ok(mut slot) = r.live_cfg.lock()
-    {
-        *slot = cfg.clone();
-    }
+pub fn current_cfg() -> AppConfig {
+    DAEMON
+        .get()
+        .and_then(|d| d.live_cfg.lock().ok().map(|c| c.clone()))
+        .unwrap_or_else(AppConfig::load)
 }
 
 pub fn registered_hotkeys_status() -> Vec<(String, bool)> {
-    RUNNER
+    DAEMON
         .get()
-        .and_then(|r| r.registrations.lock().ok().map(|v| v.clone()))
+        .and_then(|d| d.registrations.lock().ok().map(|v| v.clone()))
         .unwrap_or_default()
 }
 
-fn current_cfg() -> AppConfig {
-    RUNNER
-        .get()
-        .and_then(|r| r.live_cfg.lock().ok().map(|c| c.clone()))
-        .unwrap_or_default()
-}
-
-fn notify_ui(note: UiNotification, unhide_window: bool) {
-    if unhide_window {
-        unhide_settings_hwnd();
-    }
-    if let Some(r) = RUNNER.get() {
-        let _ = r.tx.send(note);
-        if let Ok(guard) = r.egui_ctx.lock()
-            && let Some(ref ctx) = *guard
-        {
-            if unhide_window {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            }
-            ctx.request_repaint();
+pub fn is_daemon_running() -> bool {
+    let name = to_wide_null(DAEMON_MUTEX_NAME);
+    unsafe {
+        if let Ok(h) = OpenMutexW(SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000), false, PCWSTR(name.as_ptr())) {
+            let _ = CloseHandle(h);
+            true
+        } else {
+            false
         }
     }
 }
 
-/// Explicitly unhides & focuses the Settings `HWND` via Win32 even if `winit` was hidden to tray!
-pub fn unhide_settings_hwnd() {
-    let title = to_wide_null("RustyToys Settings");
+pub fn ensure_daemon_running() -> Result<bool, String> {
+    if is_daemon_running() {
+        return Ok(false);
+    }
+    let (daemon_exe, _) = sibling_exe_paths()?;
+    if !daemon_exe.exists() {
+        return Err(format!("Daemon binary not found at {}", daemon_exe.display()));
+    }
+    Command::new(daemon_exe)
+        .spawn()
+        .map_err(|e| format!("Failed starting rustytoysd.exe: {e}"))?;
+    Ok(true)
+}
+
+pub fn stop_running_daemon() -> bool {
+    let cls = to_wide_null(DAEMON_WINDOW_CLASS);
     unsafe {
-        if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr()))
+        if let Ok(hwnd) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null())
             && !hwnd.0.is_null()
         {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-            let _ = BringWindowToTop(hwnd);
-            let _ = SetForegroundWindow(hwnd);
+            let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            return true;
         }
+    }
+    false
+}
+
+/// Spawns `rustytoys.exe` on demand (or focuses it if already open) so GUI consumes 0 MB when closed!
+pub fn spawn_gui_on_demand(args: &[&str]) {
+    if args.is_empty() {
+        let title = to_wide_null("RustyToys Settings");
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr()))
+                && !hwnd.0.is_null()
+            {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = BringWindowToTop(hwnd);
+                let _ = SetForegroundWindow(hwnd);
+                return;
+            }
+        }
+    }
+    if let Ok((_, gui_exe)) = sibling_exe_paths()
+        && gui_exe.exists()
+    {
+        let _ = Command::new(gui_exe).args(args).spawn();
     }
 }
 
 // ---------------------------------------------------------------------------
-// Direct Win32 Action Dispatchers (Work 100% independently of UI window!)
+// Zero-GUI On-Demand Action Dispatchers
 // ---------------------------------------------------------------------------
 
 pub fn dispatch_color_picker() {
     let cfg = current_cfg();
     if cfg.color_picker_activation == ColorActivationAction::OpenEditorOnly {
-        notify_ui(
-            UiNotification::ColorPicked {
-                rgb: cfg
-                    .color_history
-                    .first()
-                    .copied()
-                    .map(Rgb::from_array)
-                    .unwrap_or(Rgb::new(41, 158, 222)),
-                open_editor: true,
-                copied: String::new(),
-            },
-            true,
-        );
+        spawn_gui_on_demand(&["--color-picker"]);
         return;
     }
     if OVERLAY_BUSY.swap(true, Ordering::SeqCst) {
@@ -312,22 +306,23 @@ pub fn dispatch_color_picker() {
         let picked = run_color_picker_overlay();
         OVERLAY_BUSY.store(false, Ordering::SeqCst);
         if let Some(rgb) = picked {
+            let latest = AppConfig::load().with_recorded_color(rgb.to_array());
             let formatted = rgb.format(
-                cfg.color_picker_default_format,
-                cfg.color_picker_hex_with_hash,
+                latest.color_picker_default_format,
+                latest.color_picker_hex_with_hash,
             );
             if let Ok(mut cb) = arboard::Clipboard::new() {
-                let _ = cb.set_text(formatted.clone());
+                let _ = cb.set_text(formatted);
             }
-            let open_editor = cfg.color_picker_activation != ColorActivationAction::PickOnly;
-            notify_ui(
-                UiNotification::ColorPicked {
-                    rgb,
-                    open_editor,
-                    copied: formatted,
-                },
-                open_editor,
-            );
+            let _ = latest.save();
+            if let Some(d) = DAEMON.get()
+                && let Ok(mut slot) = d.live_cfg.lock()
+            {
+                *slot = latest.clone();
+            }
+            if latest.color_picker_activation != ColorActivationAction::PickOnly {
+                spawn_gui_on_demand(&["--color-picker"]);
+            }
         }
     });
 }
@@ -340,22 +335,15 @@ pub fn dispatch_text_extractor() {
     thread::spawn(move || {
         let snap = run_snip_overlay();
         OVERLAY_BUSY.store(false, Ordering::SeqCst);
-        if let Some(img) = snap {
-            match recognize_text(&img) {
-                Ok(mut text) if !text.trim().is_empty() => {
-                    if cfg.text_extractor_single_line {
-                        text = text.lines().map(str::trim).collect::<Vec<_>>().join(" ");
-                    }
-                    if let Ok(mut cb) = arboard::Clipboard::new() {
-                        let _ = cb.set_text(text.clone());
-                    }
-                    notify_ui(UiNotification::OcrExtracted(text), false);
-                }
-                Ok(_) => notify_ui(
-                    UiNotification::Toast("No text detected in snipped region".into()),
-                    false,
-                ),
-                Err(e) => notify_ui(UiNotification::Toast(format!("OCR error: {e}")), false),
+        if let Some(img) = snap
+            && let Ok(mut text) = recognize_text(&img)
+            && !text.trim().is_empty()
+        {
+            if cfg.text_extractor_single_line {
+                text = text.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+            }
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                let _ = cb.set_text(text);
             }
         }
     });
@@ -385,11 +373,10 @@ pub fn dispatch_screen_ruler() {
     thread::spawn(move || {
         let measured = run_screen_ruler_overlay(tol);
         OVERLAY_BUSY.store(false, Ordering::SeqCst);
-        if let Some(dim) = measured {
-            if let Ok(mut cb) = arboard::Clipboard::new() {
-                let _ = cb.set_text(dim.clone());
-            }
-            notify_ui(UiNotification::RulerMeasured(dim), false);
+        if let Some(dim) = measured
+            && let Ok(mut cb) = arboard::Clipboard::new()
+        {
+            let _ = cb.set_text(dim);
         }
     });
 }
@@ -402,10 +389,6 @@ pub fn dispatch_shortcut_guide() {
         run_shortcut_guide_overlay();
         OVERLAY_BUSY.store(false, Ordering::SeqCst);
     });
-}
-
-fn to_wide_null(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 fn is_down(vk: i32) -> bool {
@@ -424,26 +407,22 @@ fn any_non_ctrl_key_down() -> bool {
     false
 }
 
-fn apply_cursor_wrap() {
-    let rect = virtual_screen_rect();
-    let cur = cursor_pos();
-    let right = rect.x + rect.width - 1;
-    let bottom = rect.y + rect.height - 1;
-    let mut nx = cur.x;
-    let mut ny = cur.y;
-    if cur.x <= rect.x {
-        nx = right - 2;
-    } else if cur.x >= right {
-        nx = rect.x + 2;
-    }
-    if cur.y <= rect.y {
-        ny = bottom - 2;
-    } else if cur.y >= bottom {
-        ny = rect.y + 2;
-    }
-    if nx != cur.x || ny != cur.y {
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::SetCursorPos(nx, ny);
+fn hot_reload_config_if_changed() {
+    let Some(d) = DAEMON.get() else { return };
+    let curr_mtime = AppConfig::config_mtime();
+    let changed = d
+        .last_mtime
+        .lock()
+        .map(|prev| *prev != curr_mtime)
+        .unwrap_or(false);
+    if changed {
+        let fresh = AppConfig::load();
+        apply_awake_state(fresh.awake_mode, fresh.awake_keep_display_on);
+        if let Ok(mut slot) = d.live_cfg.lock() {
+            *slot = fresh;
+        }
+        if let Ok(mut mt) = d.last_mtime.lock() {
+            *mt = curr_mtime;
         }
     }
 }
@@ -458,9 +437,10 @@ unsafe fn show_tray_context_menu(hwnd: HWND) {
             (CMD_TEXT_EXTRACTOR, "Text Extractor (Win+Shift+T)"),
             (CMD_SCREEN_RULER, "Screen Ruler (Win+Ctrl+Shift+M)"),
             (CMD_FIND_MY_MOUSE, "Find My Mouse (2x Left Ctrl)"),
+            (CMD_HIGHLIGHTER, "Toggle Mouse Highlighter (Win+Shift+H)"),
             (CMD_LIGHT_SWITCH, "Light Switch (Toggle Dark/Light)"),
             (0, ""),
-            (CMD_EXIT, "Exit RustyToys"),
+            (CMD_EXIT, "Exit RustyToys Listener"),
         ];
         for &(id, label) in items {
             if id == 0 {
@@ -485,29 +465,60 @@ unsafe fn show_tray_context_menu(hwnd: HWND) {
         let _ = DestroyMenu(menu);
 
         match cmd.0 as usize {
-            CMD_OPEN_SETTINGS => notify_ui(UiNotification::OpenSettings, true),
+            CMD_OPEN_SETTINGS => spawn_gui_on_demand(&[]),
             CMD_COLOR_PICKER => dispatch_color_picker(),
             CMD_TEXT_EXTRACTOR => dispatch_text_extractor(),
             CMD_SCREEN_RULER => dispatch_screen_ruler(),
             CMD_FIND_MY_MOUSE => dispatch_find_my_mouse(),
-            CMD_LIGHT_SWITCH => {
-                if let Ok(light) = toggle_windows_light_dark() {
-                    notify_ui(
-                        UiNotification::Toast(format!(
-                            "Windows theme: {}",
-                            if light { "Light" } else { "Dark" }
-                        )),
-                        false,
-                    );
-                }
+            CMD_HIGHLIGHTER => {
+                let _ = toggle_mouse_highlighter(current_cfg);
             }
-            CMD_EXIT => notify_ui(UiNotification::ExitApp, true),
+            CMD_LIGHT_SWITCH => {
+                let _ = toggle_windows_light_dark();
+            }
+            CMD_EXIT => {
+                let _ = DestroyWindow(hwnd);
+            }
             _ => {}
         }
     }
 }
 
-unsafe extern "system" fn runner_wnd_proc(
+unsafe extern "system" fn win_shift_hook_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code >= 0 {
+        let msg = wparam.0 as u32;
+        if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+            let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+            let win_held = is_down(VK_LWIN.0 as i32) || is_down(VK_RWIN.0 as i32);
+            let shift_held = is_down(VK_SHIFT.0 as i32);
+            if win_held && shift_held {
+                if kb.vkCode == 'C' as u32
+                    && FALLBACK_CP.load(Ordering::Relaxed)
+                    && current_cfg().color_picker_enabled
+                {
+                    PREV_CP_DOWN.store(true, Ordering::Relaxed);
+                    dispatch_color_picker();
+                    return LRESULT(1);
+                }
+                if kb.vkCode == 'T' as u32
+                    && FALLBACK_TE.load(Ordering::Relaxed)
+                    && current_cfg().text_extractor_enabled
+                {
+                    PREV_TE_DOWN.store(true, Ordering::Relaxed);
+                    dispatch_text_extractor();
+                    return LRESULT(1);
+                }
+            }
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+unsafe extern "system" fn daemon_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
@@ -521,60 +532,20 @@ unsafe extern "system" fn runner_wnd_proc(
                 HK_TEXT_EXTRACTOR if cfg.text_extractor_enabled => dispatch_text_extractor(),
                 HK_FIND_MY_MOUSE if cfg.find_my_mouse_enabled => dispatch_find_my_mouse(),
                 HK_ALWAYS_ON_TOP_TILDE | HK_ALWAYS_ON_TOP_STD if cfg.always_on_top_enabled => {
-                    if let Ok((title, pinned)) = toggle_always_on_top(
+                    let _ = toggle_always_on_top(
                         cfg.always_on_top_border,
+                        cfg.always_on_top_thickness,
                         cfg.always_on_top_color,
+                        cfg.always_on_top_opacity_pct,
                         cfg.always_on_top_sound,
-                    ) {
-                        notify_ui(
-                            UiNotification::Toast(format!(
-                                "{}: {title}",
-                                if pinned { "Pinned" } else { "Unpinned" }
-                            )),
-                            false,
-                        );
-                    }
+                    );
                 }
                 HK_SCREEN_RULER if cfg.screen_ruler_enabled => dispatch_screen_ruler(),
                 HK_LIGHT_SWITCH if cfg.light_switch_enabled => {
-                    if let Ok(light) = toggle_windows_light_dark() {
-                        notify_ui(
-                            UiNotification::Toast(format!(
-                                "Windows theme: {}",
-                                if light { "Light" } else { "Dark" }
-                            )),
-                            false,
-                        );
-                    }
+                    let _ = toggle_windows_light_dark();
                 }
-                HK_CROSSHAIRS => {
-                    let on = toggle_mouse_crosshairs();
-                    notify_ui(
-                        UiNotification::Toast(format!(
-                            "Pointer Crosshairs {}",
-                            if on { "ON" } else { "OFF" }
-                        )),
-                        false,
-                    );
-                }
-                HK_HIGHLIGHTER => {
-                    let on = toggle_mouse_highlighter();
-                    notify_ui(
-                        UiNotification::Toast(format!(
-                            "Mouse Highlighter {}",
-                            if on { "ON" } else { "OFF" }
-                        )),
-                        false,
-                    );
-                }
-                HK_CURSOR_WRAP => {
-                    let mut next = cfg.clone();
-                    next.cursor_wrap_enabled = !next.cursor_wrap_enabled;
-                    sync_runner_config(&next);
-                    notify_ui(
-                        UiNotification::CursorWrapToggled(next.cursor_wrap_enabled),
-                        false,
-                    );
+                HK_HIGHLIGHTER if cfg.mouse_highlighter_enabled => {
+                    let _ = toggle_mouse_highlighter(current_cfg);
                 }
                 HK_SHORTCUT_GUIDE if cfg.shortcut_guide_enabled => dispatch_shortcut_guide(),
                 HK_PASTE_PLAIN if cfg.paste_plain_enabled => {
@@ -587,6 +558,11 @@ unsafe extern "system" fn runner_wnd_proc(
             return LRESULT(0);
         }
         WM_TIMER if wparam.0 == TIMER_POLL_ID => {
+            let tick = TICK_COUNTER.fetch_add(1, Ordering::Relaxed);
+            if tick % 40 == 0 {
+                hot_reload_config_if_changed();
+            }
+
             let cfg = current_cfg();
             if cfg.find_my_mouse_enabled {
                 let now = Instant::now();
@@ -594,8 +570,8 @@ unsafe extern "system" fn runner_wnd_proc(
                     FindMouseActivation::DoubleLeftCtrl => {
                         let lctrl = is_down(VK_LCONTROL.0 as i32);
                         let other = lctrl && any_non_ctrl_key_down();
-                        if let Some(r) = RUNNER.get()
-                            && let Ok(mut dt) = r.double_tap.lock()
+                        if let Some(d) = DAEMON.get()
+                            && let Ok(mut dt) = d.double_tap.lock()
                         {
                             let win = Duration::from_millis(cfg.find_my_mouse_double_tap_ms);
                             let (next, trig) = dt.poll(lctrl, other, now, win);
@@ -607,8 +583,8 @@ unsafe extern "system" fn runner_wnd_proc(
                     }
                     FindMouseActivation::ShakeMouse => {
                         let cur = cursor_pos();
-                        if let Some(r) = RUNNER.get()
-                            && let Ok(mut sh) = r.shake.lock()
+                        if let Some(d) = DAEMON.get()
+                            && let Ok(mut sh) = d.shake.lock()
                             && sh.step(cur.x, cur.y, now)
                         {
                             dispatch_find_my_mouse();
@@ -617,10 +593,7 @@ unsafe extern "system" fn runner_wnd_proc(
                     FindMouseActivation::ShortcutOnly => {}
                 }
             }
-            if cfg.cursor_wrap_enabled {
-                apply_cursor_wrap();
-            }
-            // Hardware-state fallback if another app (e.g. lingering PowerToys helper) held RegisterHotKey
+
             let win_held = is_down(VK_LWIN.0 as i32) || is_down(VK_RWIN.0 as i32);
             let shift_held = is_down(VK_SHIFT.0 as i32);
             if FALLBACK_CP.load(Ordering::Relaxed) && cfg.color_picker_enabled {
@@ -642,7 +615,7 @@ unsafe extern "system" fn runner_wnd_proc(
         WM_TRAYICON => {
             let event = (lparam.0 & 0xFFFF) as u32;
             if event == WM_LBUTTONDBLCLK {
-                notify_ui(UiNotification::OpenSettings, true);
+                spawn_gui_on_demand(&[]);
             } else if event == WM_RBUTTONUP {
                 unsafe { show_tray_context_menu(hwnd) };
             }
@@ -657,64 +630,45 @@ unsafe extern "system" fn runner_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-unsafe extern "system" fn win_shift_hook_proc(
-    code: i32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    if code >= 0 {
-        let msg = wparam.0 as u32;
-        if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
-            let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-            let win_held = is_down(VK_LWIN.0 as i32) || is_down(VK_RWIN.0 as i32);
-            let shift_held = is_down(VK_SHIFT.0 as i32);
-            if win_held && shift_held {
-                if kb.vkCode == 'C' as u32
-                    && FALLBACK_CP.load(Ordering::Relaxed)
-                    && current_cfg().color_picker_enabled
-                {
-                    PREV_CP_DOWN.store(true, Ordering::Relaxed);
-                    dispatch_color_picker();
-                    return LRESULT(1); // swallow explorer.exe shortcut
-                }
-                if kb.vkCode == 'T' as u32
-                    && FALLBACK_TE.load(Ordering::Relaxed)
-                    && current_cfg().text_extractor_enabled
-                {
-                    PREV_TE_DOWN.store(true, Ordering::Relaxed);
-                    dispatch_text_extractor();
-                    return LRESULT(1); // swallow explorer.exe taskbar cycle
-                }
+/// Runs the ultra-lightweight pure Win32 listener daemon on the calling thread (`rustytoysd.exe`).
+/// If `self_test_only` is true, registers hotkeys, records status, cleans up, and returns immediately.
+pub fn run_daemon_loop(self_test_only: bool) -> Result<Vec<(String, bool)>, String> {
+    let mutex_w = to_wide_null(DAEMON_MUTEX_NAME);
+    unsafe {
+        let mutex_handle = if !self_test_only {
+            let h = CreateMutexW(None, true, PCWSTR(mutex_w.as_ptr()))
+                .map_err(|e| format!("CreateMutexW failed: {e}"))?;
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(h);
+                return Err("RustyToys listener daemon is already running".into());
             }
-        }
-    }
-    unsafe { CallNextHookEx(None, code, wparam, lparam) }
-}
+            Some(h)
+        } else {
+            None
+        };
 
-pub fn spawn_runner(initial_cfg: AppConfig) -> mpsc::Receiver<UiNotification> {
-    let (tx, rx) = mpsc::channel();
-    let shared = Arc::new(RunnerShared {
-        tx,
-        egui_ctx: Mutex::new(None),
-        live_cfg: Mutex::new(initial_cfg),
-        registrations: Mutex::new(Vec::new()),
-        double_tap: Mutex::new(DoubleTapDetector::default()),
-        shake: Mutex::new(ShakeDetector::default()),
-    });
-    let _ = RUNNER.set(shared.clone());
+        let initial_cfg = AppConfig::load();
+        apply_awake_state(initial_cfg.awake_mode, initial_cfg.awake_keep_display_on);
+        let state = Arc::new(DaemonState {
+            live_cfg: Mutex::new(initial_cfg),
+            last_mtime: Mutex::new(AppConfig::config_mtime()),
+            registrations: Mutex::new(Vec::new()),
+            double_tap: Mutex::new(DoubleTapDetector::default()),
+            shake: Mutex::new(ShakeDetector::default()),
+        });
+        let _ = DAEMON.set(state.clone());
 
-    thread::spawn(move || unsafe {
-        let Ok(hinstance) = GetModuleHandleW(None) else { return };
-        let class_name = to_wide_null("RustyToysRunnerHiddenWindow");
+        let hinstance = GetModuleHandleW(None).map_err(|e| e.to_string())?;
+        let class_name = to_wide_null(DAEMON_WINDOW_CLASS);
         let wc = WNDCLASSW {
-            lpfnWndProc: Some(runner_wnd_proc),
+            lpfnWndProc: Some(daemon_wnd_proc),
             hInstance: hinstance.into(),
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()
         };
         let _ = RegisterClassW(&wc);
 
-        let Ok(hwnd) = CreateWindowExW(
+        let hwnd = CreateWindowExW(
             Default::default(),
             PCWSTR(class_name.as_ptr()),
             PCWSTR(class_name.as_ptr()),
@@ -727,9 +681,8 @@ pub fn spawn_runner(initial_cfg: AppConfig) -> mpsc::Receiver<UiNotification> {
             None,
             hinstance,
             None,
-        ) else {
-            return;
-        };
+        )
+        .map_err(|e| e.to_string())?;
 
         let specs = [
             (HK_COLOR_PICKER, MOD_WIN | MOD_SHIFT | MOD_NOREPEAT, 'C' as u32, "Win+Shift+C (Color Picker)"),
@@ -739,9 +692,7 @@ pub fn spawn_runner(initial_cfg: AppConfig) -> mpsc::Receiver<UiNotification> {
             (HK_ALWAYS_ON_TOP_STD, MOD_WIN | MOD_CONTROL | MOD_NOREPEAT, 'T' as u32, "Win+Ctrl+T (Always On Top)"),
             (HK_SCREEN_RULER, MOD_WIN | MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, 'M' as u32, "Win+Ctrl+Shift+M (Screen Ruler)"),
             (HK_LIGHT_SWITCH, MOD_WIN | MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, 'D' as u32, "Win+Ctrl+Shift+D (Light Switch)"),
-            (HK_CROSSHAIRS, MOD_WIN | MOD_ALT | MOD_NOREPEAT, 'P' as u32, "Win+Alt+P (Pointer Crosshairs)"),
             (HK_HIGHLIGHTER, MOD_WIN | MOD_SHIFT | MOD_NOREPEAT, 'H' as u32, "Win+Shift+H (Mouse Highlighter)"),
-            (HK_CURSOR_WRAP, MOD_WIN | MOD_ALT | MOD_NOREPEAT, 'U' as u32, "Win+Alt+U (Cursor Wrap)"),
             (HK_SHORTCUT_GUIDE, MOD_WIN | MOD_SHIFT | MOD_NOREPEAT, VK_OEM_2.0 as u32, "Win+Shift+/ (Shortcut Guide)"),
             (HK_PASTE_PLAIN, MOD_WIN | MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'V' as u32, "Win+Ctrl+Alt+V (Paste Plain)"),
         ];
@@ -758,12 +709,20 @@ pub fn spawn_runner(initial_cfg: AppConfig) -> mpsc::Receiver<UiNotification> {
             let status_label = if ok {
                 label.to_string()
             } else {
-                format!("{label} [Fallback Active]")
+                format!("{label} [Dual-Hook Active]")
             };
             reg_status.push((status_label, true));
         }
-        if let Ok(mut slot) = shared.registrations.lock() {
-            *slot = reg_status;
+        if let Ok(mut slot) = state.registrations.lock() {
+            *slot = reg_status.clone();
+        }
+
+        if self_test_only {
+            for (id, _, _, _) in specs {
+                let _ = UnregisterHotKey(hwnd, id);
+            }
+            let _ = DestroyWindow(hwnd);
+            return Ok(reg_status);
         }
 
         let mut nid = NOTIFYICONDATAW {
@@ -775,12 +734,12 @@ pub fn spawn_runner(initial_cfg: AppConfig) -> mpsc::Receiver<UiNotification> {
             hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
             ..Default::default()
         };
-        let tip = "RustyToys — Running (Double-click or Right-click)";
+        let tip = "RustyToys Listener (On-Demand Mode)";
         for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
             *dst = src;
         }
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
-        let _ = SetTimer(hwnd, TIMER_POLL_ID, 25, None);
+        let _ = SetTimer(hwnd, TIMER_POLL_ID, 20, None);
         let ll_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(win_shift_hook_proc), None, 0).ok();
 
         let mut msg = MSG::default();
@@ -792,15 +751,16 @@ pub fn spawn_runner(initial_cfg: AppConfig) -> mpsc::Receiver<UiNotification> {
         if let Some(h) = ll_hook {
             let _ = UnhookWindowsHookEx(h);
         }
-
         for (id, _, _, _) in specs {
             let _ = UnregisterHotKey(hwnd, id);
         }
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
         let _ = DestroyWindow(hwnd);
-    });
-
-    rx
+        if let Some(h) = mutex_handle {
+            let _ = CloseHandle(h);
+        }
+        Ok(reg_status)
+    }
 }
 
 #[cfg(test)]

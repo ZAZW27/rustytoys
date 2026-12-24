@@ -1,40 +1,38 @@
-# RustyToys (`v0.2.0`)
+# RustyToys (`v0.3.0` — On-Demand Split Architecture)
 
-A lightweight, native Rust clone of **Microsoft PowerToys** — engineered around a dedicated Win32 `RegisterHotKey` + System Tray Runner, functional Rust core modules, and a Windows 11 **WinUI 3 / Fluent Dark** Settings & ColorPickerUI clone.
+An ultra-lightweight, native Rust replacement for **Microsoft PowerToys** built on an **on-demand two-binary architecture**:
 
-- **Disk footprint**: ~5 MB single standalone `.exe` (vs. ~794 MB for Microsoft PowerToys)
-- **Idle memory**: ~15–25 MB RAM in System Tray (vs. ~300–500+ MB across 10+ processes)
-- **Zero WebView2 / .NET runtime**: Pure native Win32 + WinRT + `eframe`/`egui` OpenGL
+1. **`rustytoysd.exe` (Pure Win32 Background Listener Daemon)**:
+   - **Zero GUI, zero OpenGL, zero WebView2, zero .NET** loaded in background memory.
+   - Listens for global shortcuts (`RegisterHotKey` + `WH_KEYBOARD_LL` explorer-swallow + UIPI-safe hardware fallback) and sits quietly in the Windows System Tray.
+   - Runs lightweight Win32 overlays (**144 Hz Dirty-Rect Find My Mouse**, **144 Hz Mouse Highlighter**, **Always On Top**, **Screen Ruler**, **Text Extractor Windows OCR**, **Color Picker Loupe**, **Shortcut Guide**, **Light Switch**, **Paste Plain**) directly on demand and frees 100% of overlay buffers immediately when closed.
+2. **`rustytoys.exe` (On-Demand WinUI 3 / Fluent Dark GUI)**:
+   - Spawned **only when needed** (Settings, Color Wheel Editor after picking a color, Explorer right-click **File Locksmith**, **Image Resizer**, or **PowerRename**).
+   - **Exits completely on window close — leaving `0 MB` of GUI/GPU memory in the background!**
 
-## Implemented PowerToys Modules (18 Tools)
+## Active Modules (13 Focused Tools — Zero Bloat)
 
-| Module | Global Shortcut / Trigger | Highlights |
+| Module | Trigger | Details |
 |---|---|---|
-| **Color Picker (`v2.1`)** | `Win + Shift + C` | Live floating pill + scroll-zoom pixel grid loupe, auto-imports your local PowerToys 20-color history, 6-shade tonal strip, interactive circular HSV Color Wheel, and all **16 PowerToys formats** (`HEX`, `RGB`, `HSL`, `HSV`, `CMYK`, `HSB`, `HSI`, `HWB`, `NCol`, `CIEXYZ`, `CIELAB`, `Oklab`, `Oklch`, `VEC4`, `Decimal`, `HEX Int`) |
-| **Find My Mouse (`v1.1`)** | `2× Left Ctrl`, `Shake Mouse`, or `Win + Shift + F` | UIPI-safe (works over elevated windows like Task Manager), smooth 500ms `9× → 1×` animated zoom-in spotlight |
-| **Text Extractor** | `Win + Shift + T` | Multi-monitor screen-snip overlay + native WinRT `Windows.Media.Ocr` → instant clipboard copy |
-| **Always On Top** | `Win + ~` or `Win + Ctrl + T` | Pins/unpins foreground window (`HWND_TOPMOST`) + tints Windows 11 DWM border (`#CC1C4C`) + chime |
-| **Screen Ruler (Measure Tool)** | `Win + Ctrl + Shift + M` | Pixel-tolerance edge-detection crosshairs (`#FF4500` with end-feet) + rectangular drag ruler; click copies `W × H` |
-| **Light Switch** | `Win + Ctrl + Shift + D` | Toggles Windows 11 System & App Dark/Light mode + broadcasts `WM_SETTINGCHANGE` live |
-| **Awake** | System Tray / Settings | Prevents system sleep & optional display sleep via `SetThreadExecutionState` |
-| **Shortcut Guide** | `Win + Shift + /` | Full-screen Windows 11 & RustyToys shortcut cheat-sheet overlay |
-| **Mouse Pointer Crosshairs** | `Win + Alt + P` | Click-through layered full-screen cursor crosshairs |
-| **Mouse Highlighter** | `Win + Shift + H` | Click-through layered overlay drawing fading gold/blue click ripples |
-| **Cursor Wrap** | `Win + Alt + U` | Seamlessly wraps cursor across virtual desktop edges |
-| **Paste as Plain Text** | `Win + Ctrl + Alt + V` | Strips HTML/RTF clipboard formatting and pastes clean plain text |
-| **File Locksmith** | Settings UI / `--locksmith <path>` | Windows Restart Manager (`RmGetList`) process inspector + 1-click End Task |
-| **Image Resizer** | Settings UI / `--resize <paths...>` | Batch Lanczos3 resize with PowerToys presets (`Small`, `Medium`, `Large`, `Phone`, `Custom`) |
-| **PowerRename** | Settings UI | Bulk regex & plain-text search/replace, enumeration, case transforms, live diff preview, and 1-click Undo |
-| **Hosts File Editor** | Settings UI | Structured parser/filter/editor for `C:\Windows\System32\drivers\etc\hosts` |
-| **Environment Variables** | Settings UI | Searchable environment inspector with split `PATH` breakdown |
-| **Registry Preview** | Settings UI | Tree + raw viewer/editor for `.reg` files (UTF-16LE & UTF-8) |
-
-See [`docs/POWERTOYS_PARITY_ROADMAP.md`](docs/POWERTOYS_PARITY_ROADMAP.md) for the complete local PowerToys v0.99.1 schema snapshot and Wave 2 roadmap (`FancyZones`, `PowerToys Run`, `Peek`, `Crop and Lock`, `Quick Accent`, `Keyboard Manager`, `Workspaces`, `ZoomIt`).
+| **Color Picker (`v2.1`)** | `Win + Shift + C` | Live pixel-grid loupe (scroll to zoom), 20-color PowerToys history, 6-shade bar, circular HSV Color Wheel, all 16 PowerToys formats (`HEX`, `RGB`, `HSL`, `Oklab`, `Oklch`, `CIELAB`, `CMYK`, etc.) |
+| **Find My Mouse (`144Hz`)** | `2× Left Ctrl`, `Shake`, `Win + Shift + F` | Dirty-rect `UpdateLayeredWindowIndirect` engine (~60× faster frame render than full-frame GDI) |
+| **Mouse Highlighter (`144Hz`)** | `Win + Shift + H` | Customizable left/right click colors, opacity, radius, fade duration, easing smoothness (1–4), and style (`Soft Glow`, `Filled Disc`, `Expanding Ring`) |
+| **Always On Top** | `Win + ~` or `Win + Ctrl + T` | Exact PowerToys `Speech On.wav` / `Speech Sleep.wav` sounds + configurable `1–16 px` rounded border frame |
+| **Text Extractor** | `Win + Shift + T` | Screen-snip + native WinRT `Windows.Media.Ocr` → instant clipboard copy |
+| **File Locksmith** | Explorer Right-Click / `--locksmith` | Windows Restart Manager (`RmGetList`) inspector + 1-click End Task |
+| **Image Resizer** | Explorer Right-Click / `--resize` | Batch Lanczos3 resize with PowerToys presets (`Small`, `Medium`, `Large`, `Phone`, `Custom`) |
+| **PowerRename** | Settings UI | Bulk regex & plain-text rename with live diff preview and Undo |
+| **Screen Ruler** | `Win + Ctrl + Shift + M` | Edge-detection crosshairs (`#FF4500` + end-feet) & box pixel measurement |
+| **Light Switch** | `Win + Ctrl + Shift + D` | Flips Windows 11 System & App Dark/Light theme live |
+| **Awake** | Settings / Daemon | Prevents Windows sleep (`SetThreadExecutionState`) |
+| **Shortcut Guide** | `Win + Shift + /` | Full-screen Windows 11 & RustyToys shortcut cheat-sheet |
+| **Paste as Plain Text** | `Win + Ctrl + Alt + V` | Strips rich text formatting from clipboard on paste |
 
 ## Build & Run
 
 ```powershell
 cargo test
 cargo build --release
-.\target\release\rustytoys.exe
+.\target\release\rustytoysd.exe   # Background hotkey & tray listener
+.\target\release\rustytoys.exe    # On-demand Settings / Editor UI
 ```
