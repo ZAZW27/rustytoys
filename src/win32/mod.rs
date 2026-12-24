@@ -4,6 +4,7 @@ pub mod ocr;
 pub mod picker_overlay;
 pub mod screen;
 pub mod spotlight;
+pub mod systools;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScreenPoint {
@@ -38,7 +39,6 @@ impl ScreenRect {
 pub struct CapturedRgba {
     pub width: u32,
     pub height: u32,
-    /// BGRA8 pixel buffer (top-down) — directly compatible with WinRT SoftwareBitmap & GDI.
     pub bgra: Vec<u8>,
 }
 
