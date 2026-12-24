@@ -1,9 +1,22 @@
 [package]
 name = "rustytoys"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
-description = "Lightweight native Rust clone of Microsoft PowerToys"
+description = "Ultra-lightweight on-demand native Rust clone of Microsoft PowerToys"
 license = "MIT"
+default-run = "rustytoys"
+
+[lib]
+name = "rustytoys"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rustytoysd"
+path = "src/bin/rustytoysd.rs"
+
+[[bin]]
+name = "rustytoys"
+path = "src/main.rs"
 
 [dependencies]
 eframe = { version = "0.31", default-features = true }

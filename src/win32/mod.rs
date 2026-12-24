@@ -1,4 +1,5 @@
 pub mod hotkeys;
+pub mod integration;
 pub mod locksmith;
 pub mod ocr;
 pub mod picker_overlay;
