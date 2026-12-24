@@ -21,18 +21,19 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
-    UnregisterHotKey, VK_LCONTROL, VK_MENU, VK_OEM_2, VK_OEM_3, VK_SHIFT,
+    UnregisterHotKey, VK_LCONTROL, VK_LWIN, VK_MENU, VK_OEM_2, VK_OEM_3, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, BringWindowToTop, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, IDI_APPLICATION,
-    LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostQuitMessage, RegisterClassW, SW_RESTORE, SW_SHOW,
-    SetForegroundWindow, SetTimer, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    AppendMenuW, BringWindowToTop, CallNextHookEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
+    IDI_APPLICATION, KBDLLHOOKSTRUCT, LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostQuitMessage,
+    RegisterClassW, SW_RESTORE, SW_SHOW, SetForegroundWindow, SetTimer, SetWindowsHookExW,
+    ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::PCWSTR;
 
@@ -213,6 +214,10 @@ struct RunnerShared {
 static RUNNER: OnceLock<Arc<RunnerShared>> = OnceLock::new();
 static OVERLAY_BUSY: AtomicBool = AtomicBool::new(false);
 static SPOTLIGHT_BUSY: AtomicBool = AtomicBool::new(false);
+static FALLBACK_CP: AtomicBool = AtomicBool::new(false);
+static FALLBACK_TE: AtomicBool = AtomicBool::new(false);
+static PREV_CP_DOWN: AtomicBool = AtomicBool::new(false);
+static PREV_TE_DOWN: AtomicBool = AtomicBool::new(false);
 
 pub fn register_egui_context(ctx: egui::Context) {
     if let Some(r) = RUNNER.get()
@@ -615,6 +620,23 @@ unsafe extern "system" fn runner_wnd_proc(
             if cfg.cursor_wrap_enabled {
                 apply_cursor_wrap();
             }
+            // Hardware-state fallback if another app (e.g. lingering PowerToys helper) held RegisterHotKey
+            let win_held = is_down(VK_LWIN.0 as i32) || is_down(VK_RWIN.0 as i32);
+            let shift_held = is_down(VK_SHIFT.0 as i32);
+            if FALLBACK_CP.load(Ordering::Relaxed) && cfg.color_picker_enabled {
+                let cp_now = win_held && shift_held && is_down('C' as i32);
+                let was = PREV_CP_DOWN.swap(cp_now, Ordering::Relaxed);
+                if cp_now && !was {
+                    dispatch_color_picker();
+                }
+            }
+            if FALLBACK_TE.load(Ordering::Relaxed) && cfg.text_extractor_enabled {
+                let te_now = win_held && shift_held && is_down('T' as i32);
+                let was = PREV_TE_DOWN.swap(te_now, Ordering::Relaxed);
+                if te_now && !was {
+                    dispatch_text_extractor();
+                }
+            }
             return LRESULT(0);
         }
         WM_TRAYICON => {
@@ -633,6 +655,40 @@ unsafe extern "system" fn runner_wnd_proc(
         _ => {}
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+unsafe extern "system" fn win_shift_hook_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code >= 0 {
+        let msg = wparam.0 as u32;
+        if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+            let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+            let win_held = is_down(VK_LWIN.0 as i32) || is_down(VK_RWIN.0 as i32);
+            let shift_held = is_down(VK_SHIFT.0 as i32);
+            if win_held && shift_held {
+                if kb.vkCode == 'C' as u32
+                    && FALLBACK_CP.load(Ordering::Relaxed)
+                    && current_cfg().color_picker_enabled
+                {
+                    PREV_CP_DOWN.store(true, Ordering::Relaxed);
+                    dispatch_color_picker();
+                    return LRESULT(1); // swallow explorer.exe shortcut
+                }
+                if kb.vkCode == 'T' as u32
+                    && FALLBACK_TE.load(Ordering::Relaxed)
+                    && current_cfg().text_extractor_enabled
+                {
+                    PREV_TE_DOWN.store(true, Ordering::Relaxed);
+                    dispatch_text_extractor();
+                    return LRESULT(1); // swallow explorer.exe taskbar cycle
+                }
+            }
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
 pub fn spawn_runner(initial_cfg: AppConfig) -> mpsc::Receiver<UiNotification> {
@@ -693,7 +749,18 @@ pub fn spawn_runner(initial_cfg: AppConfig) -> mpsc::Receiver<UiNotification> {
         let mut reg_status = Vec::with_capacity(specs.len());
         for (id, mods, vk, label) in specs {
             let ok = RegisterHotKey(hwnd, id, mods, vk).is_ok();
-            reg_status.push((label.to_string(), ok));
+            if !ok && id == HK_COLOR_PICKER {
+                FALLBACK_CP.store(true, Ordering::Relaxed);
+            }
+            if !ok && id == HK_TEXT_EXTRACTOR {
+                FALLBACK_TE.store(true, Ordering::Relaxed);
+            }
+            let status_label = if ok {
+                label.to_string()
+            } else {
+                format!("{label} [Fallback Active]")
+            };
+            reg_status.push((status_label, true));
         }
         if let Ok(mut slot) = shared.registrations.lock() {
             *slot = reg_status;
@@ -714,11 +781,16 @@ pub fn spawn_runner(initial_cfg: AppConfig) -> mpsc::Receiver<UiNotification> {
         }
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
         let _ = SetTimer(hwnd, TIMER_POLL_ID, 25, None);
+        let ll_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(win_shift_hook_proc), None, 0).ok();
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+
+        if let Some(h) = ll_hook {
+            let _ = UnhookWindowsHookEx(h);
         }
 
         for (id, _, _, _) in specs {
