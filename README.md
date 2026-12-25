@@ -28,11 +28,17 @@ An ultra-lightweight, native Rust replacement for **Microsoft PowerToys** built 
 | **Shortcut Guide** | `Win + Shift + /` | Full-screen Windows 11 & RustyToys shortcut cheat-sheet |
 | **Paste as Plain Text** | `Win + Ctrl + Alt + V` | Strips rich text formatting from clipboard on paste |
 
-## Build & Run
+## Install (Plug-and-Play Single-File Setup)
+
+Download **`RustyToysSetup-v0.3.0-x64.exe`** from Releases (or build it locally below) and double-click it:
+- Installs per-user to `%LOCALAPPDATA%\Programs\RustyToys` (no Admin / UAC prompt required)
+- Registers **Windows Startup**, **Start Menu shortcut**, **Windows Settings → Installed Apps** uninstaller, and **File Explorer right-click menu** (*File Locksmith* & *Image Resizer*)
+- Supports silent install/uninstall: `RustyToysSetup-v0.3.0-x64.exe --silent` and `--uninstall --silent`
+
+## Build & Package From Source
 
 ```powershell
 cargo test
-cargo build --release
-.\target\release\rustytoysd.exe   # Background hotkey & tray listener
-.\target\release\rustytoys.exe    # On-demand Settings / Editor UI
+powershell -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1
+# Produces: .\dist\RustyToysSetup-v0.3.0-x64.exe
 ```
