@@ -1,6 +1,6 @@
-# RustyToys (`v0.3.0` — On-Demand Split Architecture)
+# <img src="assets/icons/RustyToys.png" width="36" align="top" alt="RustyToys" /> RustyToys (`v0.3.0` — On-Demand Split Architecture)
 
-An ultra-lightweight, native Rust replacement for **Microsoft PowerToys** built on an **on-demand two-binary architecture**:
+An ultra-lightweight, native Rust replacement for **Microsoft PowerToys** with custom **Windows 11 Fluent 2.5D icons** and an **on-demand two-binary architecture**:
 
 1. **`rustytoysd.exe` (Pure Win32 Background Listener Daemon)**:
    - **Zero GUI, zero OpenGL, zero WebView2, zero .NET** loaded in background memory.

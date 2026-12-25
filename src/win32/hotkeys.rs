@@ -15,7 +15,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT,
+    WPARAM,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -659,10 +662,17 @@ pub fn run_daemon_loop(self_test_only: bool) -> Result<Vec<(String, bool)>, Stri
         let _ = DAEMON.set(state.clone());
 
         let hinstance = GetModuleHandleW(None).map_err(|e| e.to_string())?;
+        let hinst: HINSTANCE = hinstance.into();
+        let icon_id_str = to_wide_null("1");
+        let app_icon = LoadIconW(hinst, PCWSTR(1usize as *const u16))
+            .or_else(|_| LoadIconW(hinst, PCWSTR(icon_id_str.as_ptr())))
+            .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+            .unwrap_or_default();
         let class_name = to_wide_null(DAEMON_WINDOW_CLASS);
         let wc = WNDCLASSW {
             lpfnWndProc: Some(daemon_wnd_proc),
-            hInstance: hinstance.into(),
+            hInstance: hinst,
+            hIcon: app_icon,
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()
         };
@@ -731,7 +741,7 @@ pub fn run_daemon_loop(self_test_only: bool) -> Result<Vec<(String, bool)>, Stri
             uID: 1,
             uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
             uCallbackMessage: WM_TRAYICON,
-            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            hIcon: app_icon,
             ..Default::default()
         };
         let tip = "RustyToys Listener (On-Demand Mode)";

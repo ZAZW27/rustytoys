@@ -19,6 +19,7 @@ use rustytoys::win32::locksmith::{LockingProcess, find_locking_processes, kill_p
 use rustytoys::win32::spotlight::{is_highlighter_active, toggle_mouse_highlighter};
 use rustytoys::win32::systools::toggle_windows_light_dark;
 use eframe::egui;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
@@ -29,6 +30,62 @@ const BG_MICA: egui::Color32 = egui::Color32::from_rgb(32, 32, 32);
 const CARD_BG: egui::Color32 = egui::Color32::from_rgb(43, 43, 43);
 const CARD_BORDER: egui::Color32 = egui::Color32::from_rgb(58, 58, 58);
 const MUTED_TEXT: egui::Color32 = egui::Color32::from_rgb(166, 166, 166);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AppIcon {
+    RustyToys,
+    ColorPicker,
+    AlwaysOnTop,
+    FindMyMouse,
+    MouseHighlighter,
+    TextExtractor,
+    FileLocksmith,
+    ImageResizer,
+    PowerRename,
+    ScreenRuler,
+    Awake,
+    LightSwitch,
+    ShortcutGuide,
+    PastePlain,
+}
+
+impl AppIcon {
+    const ALL: [Self; 14] = [
+        Self::RustyToys,
+        Self::ColorPicker,
+        Self::AlwaysOnTop,
+        Self::FindMyMouse,
+        Self::MouseHighlighter,
+        Self::TextExtractor,
+        Self::FileLocksmith,
+        Self::ImageResizer,
+        Self::PowerRename,
+        Self::ScreenRuler,
+        Self::Awake,
+        Self::LightSwitch,
+        Self::ShortcutGuide,
+        Self::PastePlain,
+    ];
+
+    fn png_bytes(self) -> &'static [u8] {
+        match self {
+            Self::RustyToys => include_bytes!("../assets/icons/RustyToys.png"),
+            Self::ColorPicker => include_bytes!("../assets/icons/ColorPicker.png"),
+            Self::AlwaysOnTop => include_bytes!("../assets/icons/AlwaysOnTop.png"),
+            Self::FindMyMouse => include_bytes!("../assets/icons/FindMyMouse.png"),
+            Self::MouseHighlighter => include_bytes!("../assets/icons/MouseHighlighter.png"),
+            Self::TextExtractor => include_bytes!("../assets/icons/TextExtractor.png"),
+            Self::FileLocksmith => include_bytes!("../assets/icons/FileLocksmith.png"),
+            Self::ImageResizer => include_bytes!("../assets/icons/ImageResizer.png"),
+            Self::PowerRename => include_bytes!("../assets/icons/PowerRename.png"),
+            Self::ScreenRuler => include_bytes!("../assets/icons/ScreenRuler.png"),
+            Self::Awake => include_bytes!("../assets/icons/Awake.png"),
+            Self::LightSwitch => include_bytes!("../assets/icons/LightSwitch.png"),
+            Self::ShortcutGuide => include_bytes!("../assets/icons/ShortcutGuide.png"),
+            Self::PastePlain => include_bytes!("../assets/icons/PastePlain.png"),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -47,12 +104,33 @@ pub enum Page {
     PowerRename,
 }
 
+impl Page {
+    pub fn icon(self) -> AppIcon {
+        match self {
+            Self::Dashboard => AppIcon::RustyToys,
+            Self::ColorPicker => AppIcon::ColorPicker,
+            Self::Awake => AppIcon::Awake,
+            Self::LightSwitch => AppIcon::LightSwitch,
+            Self::ScreenRuler => AppIcon::ScreenRuler,
+            Self::ShortcutGuide => AppIcon::ShortcutGuide,
+            Self::AlwaysOnTop => AppIcon::AlwaysOnTop,
+            Self::FindMyMouse => AppIcon::FindMyMouse,
+            Self::MouseHighlighter => AppIcon::MouseHighlighter,
+            Self::TextExtractor => AppIcon::TextExtractor,
+            Self::FileLocksmith => AppIcon::FileLocksmith,
+            Self::ImageResizer => AppIcon::ImageResizer,
+            Self::PowerRename => AppIcon::PowerRename,
+        }
+    }
+}
+
 enum WorkerMsg {
     LocksmithDone(PathBuf, Result<Vec<LockingProcess>, String>),
     ResizeDone(Vec<Result<PathBuf, String>>),
 }
 
 pub struct RustyToysApp {
+    icons: HashMap<AppIcon, egui::TextureHandle>,
     config: AppConfig,
     page: Page,
     compact_popup: bool,
@@ -115,7 +193,10 @@ impl RustyToysApp {
         let active_hsv = initial_color.to_hsv();
         let (worker_tx, worker_rx) = mpsc::channel();
 
+        let icons = load_fluent_icons(&cc.egui_ctx);
+
         let mut app = Self {
+            icons,
             config,
             page: initial_page,
             compact_popup,
@@ -225,21 +306,30 @@ impl RustyToysApp {
         }
     }
 
+    fn icon_tex(&self, ic: AppIcon) -> Option<egui::TextureId> {
+        self.icons.get(&ic).map(egui::TextureHandle::id)
+    }
+
     fn render_sidebar(&mut self, ui: &mut egui::Ui) {
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             ui.add_space(6.0);
-            ui.label(
-                egui::RichText::new("RustyToys")
-                    .strong()
-                    .size(18.0)
-                    .color(egui::Color32::WHITE),
-            );
-            ui.label(egui::RichText::new("v0.3").size(11.0).color(ACCENT_CYAN));
-        });
-        ui.horizontal(|ui| {
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new("On-Demand Architecture").size(11.0).color(MUTED_TEXT));
+            if let Some(tid) = self.icon_tex(AppIcon::RustyToys) {
+                ui.add(egui::Image::new((tid, egui::vec2(26.0, 26.0))));
+                ui.add_space(4.0);
+            }
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("RustyToys")
+                            .strong()
+                            .size(17.5)
+                            .color(egui::Color32::WHITE),
+                    );
+                    ui.label(egui::RichText::new("v0.3").size(11.0).color(ACCENT_CYAN));
+                });
+                ui.label(egui::RichText::new("On-Demand Architecture").size(10.5).color(MUTED_TEXT));
+            });
         });
         ui.add_space(10.0);
 
@@ -272,6 +362,7 @@ impl RustyToysApp {
         let selected = self.page == target;
         let desired = egui::vec2(ui.available_width(), 32.0);
         let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+        let icon_tid = self.icon_tex(target.icon());
         if ui.is_rect_visible(rect) {
             let painter = ui.painter();
             if selected || resp.hovered() {
@@ -289,8 +380,23 @@ impl RustyToysApp {
                 );
                 painter.rect_filled(bar, 1.5, ACCENT_CYAN);
             }
+            let text_x = if let Some(tid) = icon_tid {
+                let icon_rect = egui::Rect::from_min_size(
+                    egui::pos2(rect.left() + 10.0, rect.center().y - 9.0),
+                    egui::vec2(18.0, 18.0),
+                );
+                painter.image(
+                    tid,
+                    icon_rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+                rect.left() + 34.0
+            } else {
+                rect.left() + 14.0
+            };
             painter.text(
-                egui::pos2(rect.left() + 14.0, rect.center().y),
+                egui::pos2(text_x, rect.center().y),
                 egui::Align2::LEFT_CENTER,
                 label,
                 egui::FontId::proportional(13.5),
@@ -308,15 +414,17 @@ impl RustyToysApp {
     }
 
     fn render_dashboard(&mut self, ui: &mut egui::Ui) {
-        page_header(
+        page_header_with_icon(
             ui,
+            self.icon_tex(AppIcon::RustyToys),
             "Dashboard",
             "Pure Win32 background listener (rustytoysd.exe) + zero-idle-RAM on-demand UI.",
         );
 
         let daemon_alive = is_daemon_running();
-        settings_card(
+        settings_card_with_icon(
             ui,
+            self.icon_tex(AppIcon::RustyToys),
             "On-Demand Background Listener (rustytoysd.exe)",
             if daemon_alive {
                 "Running in System Tray (~2-4 MB RAM). Closing this Settings window frees 100% of GUI RAM!"
@@ -377,11 +485,13 @@ impl RustyToysApp {
         );
 
         ui.add_space(8.0);
-        ui.strong("Active Modules");
+        ui.strong("Active Modules (13 Utilities)");
         ui.add_space(6.0);
 
         let mut changed = false;
-        settings_card(ui, "Color Picker", "Live pixel-grid loupe + circular HSV Color Wheel.", |ui| {
+        let mut nav_to: Option<Page> = None;
+
+        settings_card_with_icon(ui, self.icon_tex(AppIcon::ColorPicker), "Color Picker", "Live pixel-grid loupe + circular HSV Color Wheel.", |ui| {
             keycap_row(ui, &["Win", "Shift", "C"]);
             if ui.button("Pick").clicked() {
                 dispatch_color_picker();
@@ -391,7 +501,14 @@ impl RustyToysApp {
             }
         });
 
-        settings_card(ui, "Find My Mouse", "144Hz dirty-rect spotlight overlay.", |ui| {
+        settings_card_with_icon(ui, self.icon_tex(AppIcon::AlwaysOnTop), "Always On Top", "Pin window + PowerToys sound + custom border thickness.", |ui| {
+            keycap_row(ui, &["Win", "~"]);
+            if fluent_toggle(ui, &mut self.config.always_on_top_enabled).changed() {
+                changed = true;
+            }
+        });
+
+        settings_card_with_icon(ui, self.icon_tex(AppIcon::FindMyMouse), "Find My Mouse", "144Hz dirty-rect spotlight overlay.", |ui| {
             keycap_row(ui, &["2x Ctrl"]);
             if ui.button("Test").clicked() {
                 dispatch_find_my_mouse();
@@ -401,14 +518,14 @@ impl RustyToysApp {
             }
         });
 
-        settings_card(ui, "Mouse Highlighter", "Customizable 144Hz click highlights.", |ui| {
+        settings_card_with_icon(ui, self.icon_tex(AppIcon::MouseHighlighter), "Mouse Highlighter", "Customizable 144Hz click highlights.", |ui| {
             keycap_row(ui, &["Win", "Shift", "H"]);
             if fluent_toggle(ui, &mut self.config.mouse_highlighter_enabled).changed() {
                 changed = true;
             }
         });
 
-        settings_card(ui, "Text Extractor", "Native Windows.Media.Ocr screen-snip.", |ui| {
+        settings_card_with_icon(ui, self.icon_tex(AppIcon::TextExtractor), "Text Extractor", "Native Windows.Media.Ocr screen-snip.", |ui| {
             keycap_row(ui, &["Win", "Shift", "T"]);
             if ui.button("Snip").clicked() {
                 dispatch_text_extractor();
@@ -418,14 +535,25 @@ impl RustyToysApp {
             }
         });
 
-        settings_card(ui, "Always On Top", "Pin window + PowerToys sound + custom border thickness.", |ui| {
-            keycap_row(ui, &["Win", "~"]);
-            if fluent_toggle(ui, &mut self.config.always_on_top_enabled).changed() {
-                changed = true;
+        settings_card_with_icon(ui, self.icon_tex(AppIcon::FileLocksmith), "File Locksmith", "Find & terminate processes locking files via Explorer right-click.", |ui| {
+            if ui.button("Open").clicked() {
+                nav_to = Some(Page::FileLocksmith);
             }
         });
 
-        settings_card(ui, "Screen Ruler", "Pixel-tolerance edge-detect & box ruler.", |ui| {
+        settings_card_with_icon(ui, self.icon_tex(AppIcon::ImageResizer), "Image Resizer", "Batch resize images via Explorer right-click or presets.", |ui| {
+            if ui.button("Open").clicked() {
+                nav_to = Some(Page::ImageResizer);
+            }
+        });
+
+        settings_card_with_icon(ui, self.icon_tex(AppIcon::PowerRename), "PowerRename", "Bulk regex & plain-text rename with live preview & undo.", |ui| {
+            if ui.button("Open").clicked() {
+                nav_to = Some(Page::PowerRename);
+            }
+        });
+
+        settings_card_with_icon(ui, self.icon_tex(AppIcon::ScreenRuler), "Screen Ruler", "Pixel-tolerance edge-detect & box ruler.", |ui| {
             keycap_row(ui, &["Win", "Ctrl", "Shift", "M"]);
             if ui.button("Measure").clicked() {
                 dispatch_screen_ruler();
@@ -435,20 +563,45 @@ impl RustyToysApp {
             }
         });
 
-        settings_card(ui, "Light Switch", "Toggle Windows 11 System & App Dark/Light mode.", |ui| {
+        let mut is_awake = matches!(self.config.awake_mode, AwakeMode::Indefinite);
+        settings_card_with_icon(ui, self.icon_tex(AppIcon::Awake), "Awake", "Keep PC & screen awake without altering your Windows power plan.", |ui| {
+            if fluent_toggle(ui, &mut is_awake).changed() {
+                self.config.awake_mode = if is_awake {
+                    AwakeMode::Indefinite
+                } else {
+                    AwakeMode::Off
+                };
+                changed = true;
+            }
+        });
+
+        settings_card_with_icon(ui, self.icon_tex(AppIcon::LightSwitch), "Light Switch", "Toggle Windows 11 System & App Dark/Light mode.", |ui| {
             keycap_row(ui, &["Win", "Ctrl", "Shift", "D"]);
             if fluent_toggle(ui, &mut self.config.light_switch_enabled).changed() {
                 changed = true;
             }
         });
 
-        settings_card(ui, "Paste as Plain Text", "Strip rich text formatting on paste.", |ui| {
+        settings_card_with_icon(ui, self.icon_tex(AppIcon::ShortcutGuide), "Shortcut Guide", "Full-screen cheat-sheet overlay for Windows 11 & RustyToys.", |ui| {
+            keycap_row(ui, &["Win", "Shift", "/"]);
+            if ui.button("Show").clicked() {
+                dispatch_shortcut_guide();
+            }
+            if fluent_toggle(ui, &mut self.config.shortcut_guide_enabled).changed() {
+                changed = true;
+            }
+        });
+
+        settings_card_with_icon(ui, self.icon_tex(AppIcon::PastePlain), "Paste as Plain Text", "Strip rich text formatting on paste.", |ui| {
             keycap_row(ui, &["Win", "Ctrl", "Alt", "V"]);
             if fluent_toggle(ui, &mut self.config.paste_plain_enabled).changed() {
                 changed = true;
             }
         });
 
+        if let Some(target) = nav_to {
+            self.page = target;
+        }
         if changed {
             self.save_config();
         }
@@ -499,6 +652,10 @@ impl RustyToysApp {
 
     fn render_color_picker(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal(|ui| {
+            if let Some(tid) = self.icon_tex(AppIcon::ColorPicker) {
+                ui.add(egui::Image::new((tid, egui::vec2(28.0, 28.0))));
+                ui.add_space(4.0);
+            }
             let pick_btn = egui::Button::new(
                 egui::RichText::new("Pick a color")
                     .strong()
@@ -793,8 +950,9 @@ impl RustyToysApp {
     }
 
     fn render_always_on_top(&mut self, ui: &mut egui::Ui) {
-        page_header(
+        page_header_with_icon(
             ui,
+            self.icon_tex(AppIcon::AlwaysOnTop),
             "Always On Top",
             "Pins active window with exact PowerToys pin/unpin WAV sounds and configurable border thickness.",
         );
@@ -846,8 +1004,9 @@ impl RustyToysApp {
     }
 
     fn render_find_my_mouse(&mut self, ui: &mut egui::Ui) {
-        page_header(
+        page_header_with_icon(
             ui,
+            self.icon_tex(AppIcon::FindMyMouse),
             "Find My Mouse (144Hz Dirty-Rect Engine)",
             "Updates only the small cursor bounding rect via UpdateLayeredWindowIndirect (~60x faster).",
         );
@@ -920,8 +1079,9 @@ impl RustyToysApp {
     }
 
     fn render_mouse_highlighter(&mut self, ui: &mut egui::Ui) {
-        page_header(
+        page_header_with_icon(
             ui,
+            self.icon_tex(AppIcon::MouseHighlighter),
             "Mouse Highlighter",
             "144Hz dirty-rect click highlighter with customizable colors, opacity, style, and easing smoothness.",
         );
@@ -1020,7 +1180,7 @@ impl RustyToysApp {
     }
 
     fn render_awake(&mut self, ui: &mut egui::Ui) {
-        page_header(ui, "Awake", "Prevent Windows from sleeping without touching your power plan.");
+        page_header_with_icon(ui, self.icon_tex(AppIcon::Awake), "Awake", "Prevent Windows from sleeping without touching your power plan.");
         let mut changed = false;
         let mut is_indef = matches!(self.config.awake_mode, AwakeMode::Indefinite);
         settings_card(ui, "Keep Awake Indefinitely", "Enforced by rustytoysd.exe in the background.", |ui| {
@@ -1044,7 +1204,7 @@ impl RustyToysApp {
     }
 
     fn render_light_switch(&mut self, ui: &mut egui::Ui) {
-        page_header(ui, "Light Switch", "Flip Windows 11 System & Apps between Dark and Light mode.");
+        page_header_with_icon(ui, self.icon_tex(AppIcon::LightSwitch), "Light Switch", "Flip Windows 11 System & Apps between Dark and Light mode.");
         let mut changed = false;
         settings_card(ui, "Enable Light Switch Shortcut", "Win + Ctrl + Shift + D", |ui| {
             keycap_row(ui, &["Win", "Ctrl", "Shift", "D"]);
@@ -1067,7 +1227,7 @@ impl RustyToysApp {
     }
 
     fn render_screen_ruler(&mut self, ui: &mut egui::Ui) {
-        page_header(ui, "Screen Ruler", "Live edge-detection crosshairs (#FF4500) & rectangular pixel ruler.");
+        page_header_with_icon(ui, self.icon_tex(AppIcon::ScreenRuler), "Screen Ruler", "Live edge-detection crosshairs (#FF4500) & rectangular pixel ruler.");
         let mut changed = false;
         settings_card(ui, "Enable Screen Ruler", "Click while measuring to copy W x H to clipboard.", |ui| {
             keycap_row(ui, &["Win", "Ctrl", "Shift", "M"]);
@@ -1092,7 +1252,7 @@ impl RustyToysApp {
     }
 
     fn render_shortcut_guide(&mut self, ui: &mut egui::Ui) {
-        page_header(ui, "Shortcut Guide", "Full-screen cheat-sheet overlay for Windows 11 & RustyToys.");
+        page_header_with_icon(ui, self.icon_tex(AppIcon::ShortcutGuide), "Shortcut Guide", "Full-screen cheat-sheet overlay for Windows 11 & RustyToys.");
         let mut changed = false;
         settings_card(ui, "Enable Shortcut Guide", "Win + Shift + /", |ui| {
             keycap_row(ui, &["Win", "Shift", "/"]);
@@ -1109,7 +1269,7 @@ impl RustyToysApp {
     }
 
     fn render_text_extractor(&mut self, ui: &mut egui::Ui) {
-        page_header(ui, "Text Extractor", "Snip any screen area to copy text via native Windows.Media.Ocr.");
+        page_header_with_icon(ui, self.icon_tex(AppIcon::TextExtractor), "Text Extractor", "Snip any screen area to copy text via native Windows.Media.Ocr.");
         let mut changed = false;
         settings_card(ui, "Enable Text Extractor", "Copies recognized text straight to clipboard.", |ui| {
             keycap_row(ui, &["Win", "Shift", "T"]);
@@ -1138,6 +1298,10 @@ impl RustyToysApp {
 
     fn render_file_locksmith(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal(|ui| {
+            if let Some(tid) = self.icon_tex(AppIcon::FileLocksmith) {
+                ui.add(egui::Image::new((tid, egui::vec2(28.0, 28.0))));
+                ui.add_space(4.0);
+            }
             ui.label(egui::RichText::new("File Locksmith").size(22.0).strong().color(egui::Color32::WHITE));
             if self.compact_popup {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1221,7 +1385,7 @@ impl RustyToysApp {
     }
 
     fn render_image_resizer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        page_header(ui, "Image Resizer", "Batch resize images via Explorer right-click or file picker.");
+        page_header_with_icon(ui, self.icon_tex(AppIcon::ImageResizer), "Image Resizer", "Batch resize images via Explorer right-click or file picker.");
         ui.horizontal(|ui| {
             if ui.button("Add Images...").clicked()
                 && let Some(files) = rfd::FileDialog::new()
@@ -1294,7 +1458,7 @@ impl RustyToysApp {
     }
 
     fn render_power_rename(&mut self, ui: &mut egui::Ui) {
-        page_header(ui, "PowerRename", "Bulk regex & plain-text rename with live preview and Undo.");
+        page_header_with_icon(ui, self.icon_tex(AppIcon::PowerRename), "PowerRename", "Bulk regex & plain-text rename with live preview and Undo.");
         ui.horizontal(|ui| {
             if ui.button("Select Files...").clicked()
                 && let Some(files) = rfd::FileDialog::new().pick_files()
@@ -1510,20 +1674,61 @@ fn nav_category(ui: &mut egui::Ui, title: &str) {
     ui.add_space(3.0);
 }
 
-fn page_header(ui: &mut egui::Ui, title: &str, subtitle: &str) {
-    ui.label(
-        egui::RichText::new(title)
-            .size(23.0)
-            .strong()
-            .color(egui::Color32::WHITE),
-    );
-    ui.add_space(2.0);
-    ui.label(egui::RichText::new(subtitle).size(13.0).color(MUTED_TEXT));
+fn load_fluent_icons(ctx: &egui::Context) -> HashMap<AppIcon, egui::TextureHandle> {
+    let mut map = HashMap::with_capacity(AppIcon::ALL.len());
+    for ic in AppIcon::ALL {
+        if let Ok(img) = image::load_from_memory(ic.png_bytes()) {
+            let resized = image::imageops::resize(
+                &img.into_rgba8(),
+                64,
+                64,
+                image::imageops::FilterType::Lanczos3,
+            );
+            let col = egui::ColorImage::from_rgba_unmultiplied([64, 64], resized.as_raw());
+            let tex = ctx.load_texture(format!("icon_{ic:?}"), col, egui::TextureOptions::LINEAR);
+            map.insert(ic, tex);
+        }
+    }
+    map
+}
+
+fn page_header_with_icon(
+    ui: &mut egui::Ui,
+    icon: Option<egui::TextureId>,
+    title: &str,
+    subtitle: &str,
+) {
+    ui.horizontal(|ui| {
+        if let Some(tid) = icon {
+            ui.add(egui::Image::new((tid, egui::vec2(34.0, 34.0))));
+            ui.add_space(6.0);
+        }
+        ui.vertical(|ui| {
+            ui.label(
+                egui::RichText::new(title)
+                    .size(23.0)
+                    .strong()
+                    .color(egui::Color32::WHITE),
+            );
+            ui.add_space(2.0);
+            ui.label(egui::RichText::new(subtitle).size(13.0).color(MUTED_TEXT));
+        });
+    });
     ui.add_space(14.0);
 }
 
 fn settings_card(
     ui: &mut egui::Ui,
+    title: &str,
+    subtitle: &str,
+    right_controls: impl FnOnce(&mut egui::Ui),
+) {
+    settings_card_with_icon(ui, None, title, subtitle, right_controls);
+}
+
+fn settings_card_with_icon(
+    ui: &mut egui::Ui,
+    icon: Option<egui::TextureId>,
     title: &str,
     subtitle: &str,
     right_controls: impl FnOnce(&mut egui::Ui),
@@ -1535,6 +1740,10 @@ fn settings_card(
         .inner_margin(egui::Margin::symmetric(14, 11))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
+                if let Some(tid) = icon {
+                    ui.add(egui::Image::new((tid, egui::vec2(28.0, 28.0))));
+                    ui.add_space(6.0);
+                }
                 ui.vertical(|ui| {
                     ui.label(
                         egui::RichText::new(title)

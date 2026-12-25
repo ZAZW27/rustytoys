@@ -24,6 +24,17 @@ const BG_DARK: egui::Color32 = egui::Color32::from_rgb(32, 32, 32);
 const CARD_BG: egui::Color32 = egui::Color32::from_rgb(43, 43, 43);
 const CARD_BORDER: egui::Color32 = egui::Color32::from_rgb(58, 58, 58);
 const MUTED: egui::Color32 = egui::Color32::from_rgb(168, 168, 168);
+const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/icons/RustyToys.png");
+
+fn load_app_icon() -> Option<egui::IconData> {
+    let img = image::load_from_memory(APP_ICON_PNG).ok()?.into_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
 
 fn main() -> eframe::Result<()> {
     unsafe {
@@ -57,11 +68,16 @@ fn main() -> eframe::Result<()> {
         "RustyToys Setup"
     };
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(title)
+        .with_inner_size([540.0, 440.0])
+        .with_resizable(false);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(title)
-            .with_inner_size([540.0, 440.0])
-            .with_resizable(false),
+        viewport,
         ..Default::default()
     };
 
@@ -73,12 +89,13 @@ fn main() -> eframe::Result<()> {
             vis.window_fill = BG_DARK;
             vis.panel_fill = BG_DARK;
             cc.egui_ctx.set_visuals(vis);
-            Ok(Box::new(SetupWizard::new(uninstall_mode)))
+            Ok(Box::new(SetupWizard::new(&cc.egui_ctx, uninstall_mode)))
         }),
     )
 }
 
 struct SetupWizard {
+    logo_tex: Option<egui::TextureHandle>,
     uninstall_mode: bool,
     install_dir_str: String,
     enable_startup: bool,
@@ -91,7 +108,13 @@ struct SetupWizard {
 }
 
 impl SetupWizard {
-    fn new(uninstall_mode: bool) -> Self {
+    fn new(ctx: &egui::Context, uninstall_mode: bool) -> Self {
+        let logo_tex = image::load_from_memory(APP_ICON_PNG).ok().map(|img| {
+            let resized =
+                image::imageops::resize(&img.into_rgba8(), 64, 64, image::imageops::FilterType::Lanczos3);
+            let col = egui::ColorImage::from_rgba_unmultiplied([64, 64], resized.as_raw());
+            ctx.load_texture("setup_rustytoys_logo", col, egui::TextureOptions::LINEAR)
+        });
         let dir = std::env::current_exe()
             .ok()
             .and_then(|p| {
@@ -104,6 +127,7 @@ impl SetupWizard {
             .unwrap_or_else(default_install_dir);
 
         Self {
+            logo_tex,
             uninstall_mode,
             install_dir_str: dir.to_string_lossy().into_owned(),
             enable_startup: true,
@@ -127,33 +151,41 @@ impl eframe::App for SetupWizard {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(if self.uninstall_mode {
-                            "Uninstall RustyToys"
-                        } else {
-                            "RustyToys Setup"
-                        })
-                        .size(23.0)
-                        .strong()
-                        .color(egui::Color32::WHITE),
-                    );
-                    ui.label(
-                        egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                    if let Some(ref tex) = self.logo_tex {
+                        ui.add(egui::Image::new((tex.id(), egui::vec2(38.0, 38.0))));
+                        ui.add_space(4.0);
+                    }
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(if self.uninstall_mode {
+                                    "Uninstall RustyToys"
+                                } else {
+                                    "RustyToys Setup"
+                                })
+                                .size(23.0)
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                    .size(12.5)
+                                    .color(ACCENT_CYAN),
+                            );
+                        });
+                        ui.add_space(2.0);
+                        ui.label(
+                            egui::RichText::new(if self.uninstall_mode {
+                                "Removes RustyToys binaries, Start Menu shortcuts, Startup entry, and Explorer right-click items."
+                            } else {
+                                "Ultra-lightweight native Rust PowerToys (~1.6 MB background listener + on-demand tools)."
+                            })
                             .size(12.5)
-                            .color(ACCENT_CYAN),
-                    );
+                            .color(MUTED),
+                        );
+                    });
                 });
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(if self.uninstall_mode {
-                        "Removes RustyToys binaries, Start Menu shortcuts, Startup entry, and Explorer right-click items."
-                    } else {
-                        "Ultra-lightweight native Rust PowerToys (~1.6 MB background listener + on-demand tools)."
-                    })
-                    .size(13.0)
-                    .color(MUTED),
-                );
-                ui.add_space(16.0);
+                ui.add_space(14.0);
 
                 if self.uninstall_mode {
                     egui::Frame::NONE
