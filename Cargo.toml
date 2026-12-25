@@ -2,9 +2,19 @@
 name = "rustytoys"
 version = "0.3.0"
 edition = "2024"
-description = "Ultra-lightweight on-demand native Rust clone of Microsoft PowerToys"
+description = "RustyToys — Ultra-lightweight native Rust alternative to Microsoft PowerToys"
 license = "MIT"
 default-run = "rustytoys"
+
+[package.metadata.winresource]
+ProductName = "RustyToys"
+CompanyName = "ZAZW27"
+FileDescription = "RustyToys Background Listener & Utilities"
+LegalCopyright = "Copyright (c) 2026 ZAZW27 (MIT)"
+
+[features]
+default = []
+bundle-installer = []
 
 [lib]
 name = "rustytoys"
@@ -17,6 +27,10 @@ path = "src/bin/rustytoysd.rs"
 [[bin]]
 name = "rustytoys"
 path = "src/main.rs"
+
+[[bin]]
+name = "rustytoys-setup"
+path = "src/bin/rustytoys_setup.rs"
 
 [dependencies]
 eframe = { version = "0.31", default-features = true }
@@ -37,6 +51,7 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_System_Com",
     "Win32_System_LibraryLoader",
     "Win32_System_Power",
     "Win32_System_Registry",
@@ -47,6 +62,9 @@ windows = { version = "0.58", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 opt-level = "z"
