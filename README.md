@@ -19,7 +19,7 @@ An ultra-lightweight, native Rust replacement for **Microsoft PowerToys** with c
 | **Mouse Highlighter (`144Hz`)** | `Win + Shift + H` | Customizable left/right click colors, opacity, radius, fade duration, easing smoothness (1–4), and style (`Soft Glow`, `Filled Disc`, `Expanding Ring`) |
 | **Always On Top** | `Win + ~` or `Win + Ctrl + T` | Exact PowerToys `Speech On.wav` / `Speech Sleep.wav` sounds + configurable `1–16 px` rounded border frame |
 | **Text Extractor** | `Win + Shift + T` | Screen-snip + native WinRT `Windows.Media.Ocr` → instant clipboard copy |
-| **File Locksmith** | Explorer Right-Click / `--locksmith` | Windows Restart Manager (`RmGetList`) inspector + 1-click End Task |
+| **File Locksmith** | Explorer Right-Click / `--locksmith` | Multi-threaded NT Kernel handle & FCB scanner (`NtQuerySystemInformation` + `NtQueryInformationFile`, ~15–25 ms regardless of folder size) + real Win32 app icons & 1-click End Task |
 | **Image Resizer** | Explorer Right-Click / `--resize` | Batch Lanczos3 resize with PowerToys presets (`Small`, `Medium`, `Large`, `Phone`, `Custom`) |
 | **PowerRename** | Settings UI | Bulk regex & plain-text rename with live diff preview and Undo |
 | **Screen Ruler** | `Win + Ctrl + Shift + M` | Edge-detection crosshairs (`#FF4500` + end-feet) & box pixel measurement |

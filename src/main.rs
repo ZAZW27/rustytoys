@@ -22,6 +22,34 @@ fn main() -> eframe::Result<()> {
     }
 
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(pos) = raw_args.iter().position(|a| a == "--locksmith-bench")
+        && let Some(target_str) = raw_args.get(pos + 1)
+    {
+        match rustytoys::win32::locksmith::scan_locking_processes_detailed(std::path::Path::new(
+            target_str,
+        )) {
+            Ok(rep) => {
+                println!(
+                    "RustyToys NT Kernel Locksmith: Scanned {} kernel handles in {:.2} ms -> {} locking app group(s):",
+                    rep.scanned_handles,
+                    rep.elapsed_ms,
+                    rep.processes.len()
+                );
+                for p in &rep.processes {
+                    println!(
+                        "  - {} (PIDs: {:?}, {} locked path(s), icon={}B) -> {}",
+                        p.name,
+                        p.pids,
+                        p.locked_paths.len(),
+                        p.icon_rgba_32.as_ref().map_or(0, Vec::len),
+                        p.exe_path
+                    );
+                }
+            }
+            Err(e) => eprintln!("Locksmith error: {e}"),
+        }
+        return Ok(());
+    }
     if raw_args.iter().any(|a| a == "--self-test") {
         run_self_test_and_microbench();
         return Ok(());

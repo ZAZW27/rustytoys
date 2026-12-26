@@ -15,11 +15,14 @@ use rustytoys::win32::integration::{
     is_context_menu_enabled, is_startup_enabled, set_context_menu_enabled, set_startup_enabled,
     sibling_exe_paths,
 };
-use rustytoys::win32::locksmith::{LockingProcess, find_locking_processes, kill_process};
+use rustytoys::win32::locksmith::{
+    LockingProcess, LocksmithScanReport, kill_process, kill_process_group,
+    scan_locking_processes_detailed,
+};
 use rustytoys::win32::spotlight::{is_highlighter_active, toggle_mouse_highlighter};
 use rustytoys::win32::systools::toggle_windows_light_dark;
 use eframe::egui;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
@@ -125,7 +128,6 @@ impl Page {
 }
 
 enum WorkerMsg {
-    LocksmithDone(PathBuf, Result<Vec<LockingProcess>, String>),
     ResizeDone(Vec<Result<PathBuf, String>>),
 }
 
@@ -155,7 +157,9 @@ pub struct RustyToysApp {
     // File Locksmith
     locksmith_target: Option<PathBuf>,
     locksmith_results: Vec<LockingProcess>,
-    locksmith_busy: bool,
+    locksmith_app_icons: HashMap<String, egui::TextureHandle>,
+    locksmith_expanded: BTreeSet<String>,
+    locksmith_elapsed_ms: Option<f64>,
 
     // Image Resizer
     resizer_files: Vec<PathBuf>,
@@ -213,7 +217,9 @@ impl RustyToysApp {
             last_ocr_text: String::new(),
             locksmith_target: None,
             locksmith_results: Vec::new(),
-            locksmith_busy: false,
+            locksmith_app_icons: HashMap::new(),
+            locksmith_expanded: BTreeSet::new(),
+            locksmith_elapsed_ms: None,
             resizer_files: initial_resize,
             resizer_preset: ResizePreset::Medium,
             resizer_custom_w: 135,
@@ -228,7 +234,8 @@ impl RustyToysApp {
         };
 
         if let Some(target) = initial_locksmith {
-            app.trigger_locksmith_scan(target, &cc.egui_ctx);
+            // Sub-25ms NT kernel scan runs synchronously before Frame 1 -> zero loading screen!
+            app.run_locksmith_scan_instant(target, &cc.egui_ctx);
         }
         app
     }
@@ -256,37 +263,56 @@ impl RustyToysApp {
         self.hex_input = rgb.to_hex();
     }
 
-    fn trigger_locksmith_scan(&mut self, path: PathBuf, ctx: &egui::Context) {
-        self.locksmith_target = Some(path.clone());
-        self.locksmith_busy = true;
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        thread::spawn(move || {
-            let res = find_locking_processes(&path);
-            let _ = tx.send(WorkerMsg::LocksmithDone(path, res));
-            ctx_clone.request_repaint();
-        });
+    fn apply_locksmith_report(
+        &mut self,
+        path: PathBuf,
+        res: Result<LocksmithScanReport, String>,
+        ctx: &egui::Context,
+        toast_when_empty: bool,
+    ) {
+        self.locksmith_target = Some(path);
+        match res {
+            Ok(report) => {
+                self.locksmith_elapsed_ms = Some(report.elapsed_ms);
+                for proc_item in &report.processes {
+                    let key = if !proc_item.exe_path.is_empty() {
+                        proc_item.exe_path.to_lowercase()
+                    } else {
+                        proc_item.name.to_lowercase()
+                    };
+                    if !self.locksmith_app_icons.contains_key(&key)
+                        && let Some(ref rgba) = proc_item.icon_rgba_32
+                        && rgba.len() == 32 * 32 * 4
+                    {
+                        let img = egui::ColorImage::from_rgba_unmultiplied([32, 32], rgba);
+                        let tex = ctx.load_texture(
+                            format!("lock_exe_icon_{key}"),
+                            img,
+                            egui::TextureOptions::LINEAR,
+                        );
+                        self.locksmith_app_icons.insert(key, tex);
+                    }
+                }
+                if toast_when_empty && report.processes.is_empty() {
+                    self.show_toast("No locking processes found — file/folder is unlocked!");
+                }
+                self.locksmith_results = report.processes;
+            }
+            Err(e) => {
+                self.locksmith_results.clear();
+                self.show_toast(e);
+            }
+        }
+    }
+
+    fn run_locksmith_scan_instant(&mut self, path: PathBuf, ctx: &egui::Context) {
+        let res = scan_locking_processes_detailed(&path);
+        self.apply_locksmith_report(path, res, ctx, false);
     }
 
     fn poll_workers(&mut self) {
         while let Ok(msg) = self.worker_rx.try_recv() {
             match msg {
-                WorkerMsg::LocksmithDone(path, res) => {
-                    self.locksmith_busy = false;
-                    self.locksmith_target = Some(path);
-                    match res {
-                        Ok(list) => {
-                            if list.is_empty() {
-                                self.show_toast("No locking processes found — file is unlocked!");
-                            }
-                            self.locksmith_results = list;
-                        }
-                        Err(e) => {
-                            self.locksmith_results.clear();
-                            self.show_toast(e);
-                        }
-                    }
-                }
                 WorkerMsg::ResizeDone(results) => {
                     self.resizer_busy = false;
                     self.resizer_log.clear();
@@ -1297,90 +1323,248 @@ impl RustyToysApp {
     }
 
     fn render_file_locksmith(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let header_title = self
+            .locksmith_target
+            .as_ref()
+            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "File Locksmith".to_string());
+
         ui.horizontal(|ui| {
             if let Some(tid) = self.icon_tex(AppIcon::FileLocksmith) {
-                ui.add(egui::Image::new((tid, egui::vec2(28.0, 28.0))));
+                ui.add(egui::Image::new((tid, egui::vec2(26.0, 26.0))));
                 ui.add_space(4.0);
             }
-            ui.label(egui::RichText::new("File Locksmith").size(22.0).strong().color(egui::Color32::WHITE));
-            if self.compact_popup {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("All Settings").clicked() {
-                        self.compact_popup = false;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(880.0, 610.0)));
-                    }
-                });
+            ui.label(
+                egui::RichText::new(&header_title)
+                    .size(21.0)
+                    .strong()
+                    .color(egui::Color32::WHITE),
+            );
+            if let Some(ms) = self.locksmith_elapsed_ms {
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(format!("{ms:.1} ms"))
+                        .size(11.5)
+                        .color(ACCENT_CYAN),
+                );
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.compact_popup && ui.button("All Settings").clicked() {
+                    self.compact_popup = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(880.0, 610.0)));
+                }
+                if let Some(target) = self.locksmith_target.clone()
+                    && ui.button("Refresh").on_hover_text("Re-scan open kernel handles").clicked()
+                {
+                    self.run_locksmith_scan_instant(target, ctx);
+                }
+            });
         });
-        ui.label(
-            egui::RichText::new("Right-click any file/folder in Explorer -> 'Unlock with File Locksmith', or pick below.")
+
+        if let Some(ref t) = self.locksmith_target {
+            ui.label(
+                egui::RichText::new(t.display().to_string())
+                    .size(11.5)
+                    .color(MUTED_TEXT),
+            );
+        } else {
+            ui.label(
+                egui::RichText::new(
+                    "Right-click any file or folder in Explorer -> 'Unlock with File Locksmith', or pick below.",
+                )
                 .size(12.5)
                 .color(MUTED_TEXT),
-        );
-        ui.add_space(10.0);
+            );
+        }
+        ui.add_space(8.0);
 
         ui.horizontal(|ui| {
             if ui.button("Select File...").clicked()
                 && let Some(p) = rfd::FileDialog::new().pick_file()
             {
-                self.trigger_locksmith_scan(p, ctx);
+                self.run_locksmith_scan_instant(p, ctx);
             }
             if ui.button("Select Folder...").clicked()
                 && let Some(p) = rfd::FileDialog::new().pick_folder()
             {
-                self.trigger_locksmith_scan(p, ctx);
-            }
-            if let Some(target) = self.locksmith_target.clone()
-                && ui.button("Refresh").clicked()
-            {
-                self.trigger_locksmith_scan(target, ctx);
+                self.run_locksmith_scan_instant(p, ctx);
             }
         });
+        ui.add_space(10.0);
 
-        if let Some(ref t) = self.locksmith_target {
-            ui.add_space(6.0);
-            ui.monospace(format!("Target: {}", t.display()));
-        }
-        ui.add_space(8.0);
-
-        if self.locksmith_busy {
-            ui.label("Scanning with Windows Restart Manager...");
-            return;
-        }
         if self.locksmith_results.is_empty() {
-            ui.label(egui::RichText::new("No locking processes found.").color(MUTED_TEXT));
+            egui::Frame::NONE
+                .fill(CARD_BG)
+                .stroke(egui::Stroke::new(1.0_f32, CARD_BORDER))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::symmetric(16, 14))
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("No locking processes found — this file or folder is unlocked.")
+                            .size(13.5)
+                            .color(MUTED_TEXT),
+                    );
+                });
             return;
         }
 
-        let mut kill_pid: Option<u32> = None;
+        enum LockAction {
+            KillGroup(Vec<u32>, String),
+            KillSinglePid(u32),
+            ToggleExpand(String),
+        }
+        let mut action: Option<LockAction> = None;
+        let fallback_icon = self.icon_tex(AppIcon::FileLocksmith);
+
         egui::ScrollArea::vertical().show(ui, |ui| {
             for p in &self.locksmith_results {
-                let sub = if p.service_short_name.is_empty() {
-                    format!("PID {}", p.pid)
+                let icon_key = if !p.exe_path.is_empty() {
+                    p.exe_path.to_lowercase()
                 } else {
-                    format!("PID {}  |  Service: {}", p.pid, p.service_short_name)
+                    p.name.to_lowercase()
                 };
-                settings_card(ui, &p.name, &sub, |ui| {
-                    if ui
-                        .button(egui::RichText::new("End Task").color(egui::Color32::from_rgb(255, 115, 115)))
-                        .clicked()
-                    {
-                        kill_pid = Some(p.pid);
-                    }
-                });
+                let app_icon_tid = self
+                    .locksmith_app_icons
+                    .get(&icon_key)
+                    .map(egui::TextureHandle::id)
+                    .or(fallback_icon);
+                let expanded = self.locksmith_expanded.contains(&icon_key);
+
+                egui::Frame::NONE
+                    .fill(CARD_BG)
+                    .stroke(egui::Stroke::new(1.0_f32, CARD_BORDER))
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if let Some(tid) = app_icon_tid {
+                                ui.add(egui::Image::new((tid, egui::vec2(24.0, 24.0))));
+                                ui.add_space(6.0);
+                            }
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    egui::RichText::new(&p.name)
+                                        .size(14.5)
+                                        .strong()
+                                        .color(egui::Color32::WHITE),
+                                );
+                                let sub = if p.pids.len() == 1 {
+                                    format!(
+                                        "PID {}  •  {} locked path{}",
+                                        p.pid,
+                                        p.locked_paths.len(),
+                                        if p.locked_paths.len() == 1 { "" } else { "s" }
+                                    )
+                                } else {
+                                    format!(
+                                        "{} processes  •  {} locked path{}",
+                                        p.pids.len(),
+                                        p.locked_paths.len(),
+                                        if p.locked_paths.len() == 1 { "" } else { "s" }
+                                    )
+                                };
+                                ui.label(egui::RichText::new(sub).size(11.5).color(MUTED_TEXT));
+                            });
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let chev = if expanded { "▴" } else { "▾" };
+                                if ui
+                                    .add(
+                                        egui::Button::new(egui::RichText::new(chev).size(13.0))
+                                            .min_size(egui::vec2(28.0, 30.0)),
+                                    )
+                                    .on_hover_text("Show PIDs & locked paths")
+                                    .clicked()
+                                {
+                                    action = Some(LockAction::ToggleExpand(icon_key.clone()));
+                                }
+
+                                let end_btn = egui::Button::new(
+                                    egui::RichText::new("End task")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(egui::Color32::WHITE),
+                                )
+                                .fill(egui::Color32::from_rgb(56, 56, 60))
+                                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(76, 76, 82)))
+                                .min_size(egui::vec2(96.0, 30.0));
+                                if ui.add(end_btn).clicked() {
+                                    action = Some(LockAction::KillGroup(p.pids.clone(), p.name.clone()));
+                                }
+                            });
+                        });
+
+                        if expanded {
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+                            if !p.exe_path.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(format!("Executable: {}", p.exe_path))
+                                        .size(11.5)
+                                        .color(MUTED_TEXT),
+                                );
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(egui::RichText::new("PIDs:").size(11.5).strong());
+                                for &single_pid in &p.pids {
+                                    if ui
+                                        .small_button(format!("PID {single_pid}  ✕"))
+                                        .on_hover_text("Terminate only this PID")
+                                        .clicked()
+                                    {
+                                        action = Some(LockAction::KillSinglePid(single_pid));
+                                    }
+                                }
+                            });
+                            ui.add_space(4.0);
+                            for lp in p.locked_paths.iter().take(12) {
+                                ui.monospace(egui::RichText::new(lp).size(11.0).color(egui::Color32::from_rgb(205, 205, 210)));
+                            }
+                            if p.locked_paths.len() > 12 {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "... and {} more locked path(s)",
+                                        p.locked_paths.len() - 12
+                                    ))
+                                    .size(11.0)
+                                    .color(MUTED_TEXT),
+                                );
+                            }
+                        }
+                    });
+                ui.add_space(6.0);
             }
         });
 
-        if let Some(pid) = kill_pid {
-            match kill_process(pid) {
-                Ok(()) => {
-                    self.show_toast(format!("Terminated PID {pid}"));
+        match action {
+            Some(LockAction::ToggleExpand(k)) => {
+                if !self.locksmith_expanded.remove(&k) {
+                    self.locksmith_expanded.insert(k);
+                }
+            }
+            Some(LockAction::KillGroup(pids, app_name)) => match kill_process_group(&pids, &app_name) {
+                Ok(n) => {
+                    self.show_toast(format!("Ended {app_name} ({n} process{})", if n == 1 { "" } else { "es" }));
+                    std::thread::sleep(Duration::from_millis(60));
                     if let Some(t) = self.locksmith_target.clone() {
-                        self.trigger_locksmith_scan(t, ctx);
+                        self.run_locksmith_scan_instant(t, ctx);
                     }
                 }
                 Err(e) => self.show_toast(e),
-            }
+            },
+            Some(LockAction::KillSinglePid(pid)) => match kill_process(pid) {
+                Ok(()) => {
+                    self.show_toast(format!("Terminated PID {pid}"));
+                    std::thread::sleep(Duration::from_millis(60));
+                    if let Some(t) = self.locksmith_target.clone() {
+                        self.run_locksmith_scan_instant(t, ctx);
+                    }
+                }
+                Err(e) => self.show_toast(e),
+            },
+            None => {}
         }
     }
 
@@ -1595,6 +1779,10 @@ impl RustyToysApp {
 impl eframe::App for RustyToysApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_workers();
+        if self.compact_popup && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
 
         if !self.compact_popup {
             egui::SidePanel::left("winui_sidebar")
