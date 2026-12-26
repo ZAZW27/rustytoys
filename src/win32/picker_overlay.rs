@@ -3,7 +3,7 @@ use crate::win32::screen::{capture_region, cursor_pos, virtual_screen_rect};
 use crate::win32::{CapturedRgba, ScreenPoint, ScreenRect};
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CreateCompatibleBitmap,
@@ -13,18 +13,27 @@ use windows::Win32::Graphics::Gdi::{
     SRCCOPY, SelectObject, SetBkMode, SetDIBitsToDevice, SetTextColor, StretchDIBits, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_ESCAPE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetMessageW, HWND_TOPMOST, IDC_CROSS, LoadCursorW, MSG, PostQuitMessage, RegisterClassW,
-    SW_SHOW, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow,
-    TranslateMessage, UnregisterClassW, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WNDCLASSW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    BringWindowToTop, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, GetMessageW, HWND_TOPMOST, IDC_CROSS, KBDLLHOOKSTRUCT, KillTimer,
+    LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOW, SWP_SHOWWINDOW,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    TranslateMessage, UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL, WM_CLOSE,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_VISIBLE,
 };
 use windows::core::PCWSTR;
 
 const VK_ESCAPE_U32: u32 = 0x1B;
+const OVERLAY_ESC_TIMER_ID: usize = 77;
 static CLASS_SEQ: AtomicU32 = AtomicU32::new(1);
+static ACTIVE_OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
+static OVERLAY_ESC_CANCELLED: AtomicBool = AtomicBool::new(false);
+static OVERLAY_ESC_ARMED: AtomicBool = AtomicBool::new(false);
 
 enum OverlayMode {
     ColorPicker {
@@ -387,6 +396,72 @@ fn draw_shortcut_guide_hud(hdc: windows::Win32::Graphics::Gdi::HDC, st: &Overlay
     }
 }
 
+fn cancel_and_quit_overlay() {
+    OVERLAY_ESC_CANCELLED.store(true, Ordering::SeqCst);
+    OVERLAY_STATE.with(|cell| {
+        if let Some(st) = cell.borrow_mut().as_mut() {
+            match &mut st.mode {
+                OverlayMode::ColorPicker { result, .. } => {
+                    *result = None;
+                }
+                OverlayMode::Snip {
+                    drag_start,
+                    drag_end,
+                    result,
+                } => {
+                    *drag_start = None;
+                    *drag_end = None;
+                    *result = None;
+                }
+                OverlayMode::ScreenRuler {
+                    drag_start,
+                    drag_end,
+                    copied,
+                    ..
+                } => {
+                    *drag_start = None;
+                    *drag_end = None;
+                    *copied = None;
+                }
+                OverlayMode::ShortcutGuide => {}
+            }
+        }
+    });
+    unsafe {
+        let _ = ReleaseCapture();
+        PostQuitMessage(0);
+    }
+}
+
+unsafe extern "system" fn overlay_esc_hook_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code >= 0 {
+        let msg = wparam.0 as u32;
+        if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+            let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+            if kb.vkCode == VK_ESCAPE_U32 {
+                OVERLAY_ESC_CANCELLED.store(true, Ordering::SeqCst);
+                let raw_hwnd = ACTIVE_OVERLAY_HWND.load(Ordering::SeqCst);
+                if raw_hwnd != 0 {
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(raw_hwnd as *mut c_void),
+                            WM_CLOSE,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+                return LRESULT(1);
+            }
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
 unsafe extern "system" fn overlay_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -454,6 +529,9 @@ unsafe extern "system" fn overlay_wnd_proc(
                         | OverlayMode::ScreenRuler { drag_start, drag_end, .. } => {
                             *drag_start = Some(ScreenPoint { x, y });
                             *drag_end = Some(ScreenPoint { x, y });
+                            unsafe {
+                                let _ = SetCapture(hwnd);
+                            }
                         }
                         OverlayMode::ShortcutGuide => {
                             should_close = true;
@@ -509,19 +587,36 @@ unsafe extern "system" fn overlay_wnd_proc(
                 }
             });
             if should_close {
-                unsafe { PostQuitMessage(0) };
+                unsafe {
+                    let _ = ReleaseCapture();
+                    PostQuitMessage(0);
+                }
             }
             return LRESULT(0);
         }
-        WM_RBUTTONDOWN => {
-            unsafe { PostQuitMessage(0) };
+        WM_RBUTTONDOWN | WM_CLOSE => {
+            cancel_and_quit_overlay();
             return LRESULT(0);
         }
-        WM_KEYDOWN => {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
             if wparam.0 as u32 == VK_ESCAPE_U32 {
-                unsafe { PostQuitMessage(0) };
+                cancel_and_quit_overlay();
                 return LRESULT(0);
             }
+        }
+        WM_TIMER if wparam.0 == OVERLAY_ESC_TIMER_ID => {
+            if OVERLAY_ESC_CANCELLED.load(Ordering::SeqCst) {
+                cancel_and_quit_overlay();
+                return LRESULT(0);
+            }
+            let esc_down = unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 };
+            if !esc_down {
+                OVERLAY_ESC_ARMED.store(true, Ordering::Relaxed);
+            } else if OVERLAY_ESC_ARMED.load(Ordering::Relaxed) {
+                // UIPI-safe hardware fallback: catches Esc even when an Admin window had focus!
+                cancel_and_quit_overlay();
+            }
+            return LRESULT(0);
         }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -761,6 +856,15 @@ fn run_overlay(mode: OverlayMode) -> Option<OverlayState> {
         )
         .ok()?;
 
+        OVERLAY_ESC_CANCELLED.store(false, Ordering::SeqCst);
+        let esc_currently_down = (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0;
+        OVERLAY_ESC_ARMED.store(!esc_currently_down, Ordering::SeqCst);
+        ACTIVE_OVERLAY_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+
+        let esc_hook =
+            SetWindowsHookExW(WH_KEYBOARD_LL, Some(overlay_esc_hook_proc), None, 0).ok();
+        let _ = SetTimer(hwnd, OVERLAY_ESC_TIMER_ID, 16, None);
+
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetWindowPos(
             hwnd,
@@ -777,10 +881,19 @@ fn run_overlay(mode: OverlayMode) -> Option<OverlayState> {
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if OVERLAY_ESC_CANCELLED.load(Ordering::SeqCst) {
+                cancel_and_quit_overlay();
+                break;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
 
+        ACTIVE_OVERLAY_HWND.store(0, Ordering::SeqCst);
+        let _ = KillTimer(hwnd, OVERLAY_ESC_TIMER_ID);
+        if let Some(h) = esc_hook {
+            let _ = UnhookWindowsHookEx(h);
+        }
         let _ = DestroyWindow(hwnd);
         let _ = UnregisterClassW(PCWSTR(class_name.as_ptr()), hinstance);
     }
